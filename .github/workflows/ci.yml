@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [20, 22]
+
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run repository static checks
+        run: npm run check
+
+      - name: Run end-to-end test suite
+        run: npm test
+
+      - name: Run search precision and abstention eval
+        run: npm run test:eval
+
+      - name: Dry-run cross-client installer and status
+        run: |
+          node scripts/install.mjs --dry-run --target auto
+          node scripts/install.mjs --dry-run --target all
+          node scripts/install.mjs --status

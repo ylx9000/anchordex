@@ -1,0 +1,553 @@
+#!/usr/bin/env node
+// memory-mcp-server.mjs — Zero-dependency stdio JSON-RPC 2.0 MCP Server for Memory Vault
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile as execFileCb } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import {
+  VAULT,
+  BACKUP_ROOT,
+  parseCard,
+  auditCard,
+  scanVault,
+  isVaultCard,
+  writeFileAtomic,
+  safeResolveRel,
+  localDay,
+} from './memory-lib.mjs';
+import { searchVaultCards } from './memory-search.mjs';
+
+const execFile = promisify(execFileCb);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+let PKG_VERSION = '1.0.0-beta';
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'package.json'), 'utf8'));
+  if (pkg?.version) PKG_VERSION = String(pkg.version);
+} catch {}
+const VALID_KINDS = new Set(['env', 'mistake', 'tool', 'project', 'knowledge', 'relation', 'note', 'system', 'prompt']);
+const ALLOWED_TOP_DIRS = new Set(['00-System', '02-Projects', '03-Knowledge', '05-Prompts', '07-Tools', '08-Mistakes', '10-Env', '20-Relation']);
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+const sendResult = (id, result) => send({ jsonrpc: '2.0', id, result });
+const sendError = (id, code, message, data) => {
+  const err = { code, message };
+  if (data !== undefined) err.data = data;
+  send({ jsonrpc: '2.0', id, error: err });
+};
+
+const stripBom = (s) => String(s).replace(/^\uFEFF/, '');
+
+async function runTool(scriptName, args = []) {
+  const scriptPath = path.join(HERE, scriptName);
+  try {
+    const { stdout, stderr } = await execFile(process.execPath, [scriptPath, ...args], {
+      encoding: 'utf8',
+      maxBuffer: 12 * 1024 * 1024,
+      windowsHide: true,
+      timeout: 30000,
+    });
+    return { exitCode: 0, stdout: stdout || '', stderr: stderr || '' };
+  } catch (e) {
+    return {
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+      stdout: e.stdout ? String(e.stdout) : '',
+      stderr: e.stderr ? String(e.stderr) : (e.message || String(e)),
+    };
+  }
+}
+
+function tryJson(text) {
+  try { return JSON.parse(String(text || '').trim()); } catch { return null; }
+}
+
+function yamlScalar(v) {
+  const s = String(v ?? '').replace(/\r?\n/g, ' ').trim();
+  if (!s) return '""';
+  if (/[:#\[\]{},&*!|>'"%@`]|^\s|\s$/.test(s)) {
+    return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  }
+  return s;
+}
+
+function summarizeAudit() {
+  const { cards, daily, scanned } = scanVault({ vault: VAULT });
+  const tiers = { star1: 0, star2: 0, star3: 0 };
+  const codes = {};
+  let active = 0, retired = 0, archived = 0, appliesWhenActive = 0, verifiedAtActive = 0;
+  for (const c of cards) {
+    if (c.isRetired) retired++;
+    else {
+      active++;
+      if (c.isArchived) archived++;
+      if (c.appliesWhen) appliesWhenActive++;
+      if (c.verifiedAt) verifiedAtActive++;
+    }
+    tiers['star' + c.tier] = (tiers['star' + c.tier] || 0) + 1;
+    for (const f of c.flags) codes[f.code] = (codes[f.code] || 0) + 1;
+  }
+  return { scanned: cards.length, active, archived, retired, daily, filesScanned: scanned, applies_when: appliesWhenActive, verified_at: verifiedAtActive, tiers, codes };
+}
+
+async function handleIndex(args) {
+  const action = args?.action === 'rebuild' ? 'rebuild' : 'read';
+  const maxChars = Math.max(1000, Math.min(Number(args?.max_chars || 16000), 50000));
+  const indexPath = path.join(VAULT, '00-System', 'INDEX.md');
+  let rebuildOut = null;
+  if (action === 'rebuild') {
+    const res = await runTool('memory-index.mjs', ['--write']);
+    rebuildOut = { exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
+    if (res.exitCode !== 0) throw new Error('memory-index --write failed: ' + rebuildOut.output);
+  } else if (!fs.existsSync(indexPath)) {
+    const res = await runTool('memory-index.mjs', ['--init', '--write']);
+    rebuildOut = { autoInitialized: true, exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
+    if (res.exitCode !== 0) throw new Error('memory-index --init --write failed: ' + rebuildOut.output);
+  }
+  const content = fs.existsSync(indexPath) ? stripBom(fs.readFileSync(indexPath, 'utf8')) : '';
+  const truncated = content.length > maxChars;
+  const result = {
+    vault: VAULT,
+    action,
+    length: content.length,
+    truncated,
+    content: truncated ? content.slice(0, maxChars) + '\n...(truncated)' : content,
+  };
+  if (rebuildOut) result.rebuild = rebuildOut;
+  if (args?.include_audit) result.audit = summarizeAudit();
+  return result;
+}
+
+async function handleSearch(args) {
+  return searchVaultCards({
+    query: args?.query,
+    kind: args?.kind,
+    tag: args?.tag,
+    includeRetired: Boolean(args?.include_retired),
+    limit: args?.limit,
+  });
+}
+
+async function handleRead(args) {
+  const { norm, abs } = safeResolveRel(args?.rel);
+  if (!fs.existsSync(abs)) throw new Error('Card not found: ' + norm);
+  const raw = fs.readFileSync(abs, 'utf8');
+  const hasBom = raw.charCodeAt(0) === 0xFEFF;
+  const content = stripBom(raw);
+  const st = fs.statSync(abs);
+  const meta = isVaultCard(norm) ? auditCard(norm, content, st.mtimeMs, { vault: VAULT }) : null;
+  return {
+    rel: norm,
+    abs,
+    hasBom,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    meta: meta ? {
+      title: meta.title,
+      status: meta.status,
+      tier: meta.tier,
+      tags: meta.tags,
+      applies_when: meta.appliesWhen || undefined,
+      not_when: meta.notWhen || undefined,
+      verified_at: meta.verifiedAt || undefined,
+      evidence: meta.evidence || undefined,
+      superseded_by: meta.supersededBy || undefined,
+      superseded_at: meta.supersededAt || undefined,
+      flags: meta.flags,
+    } : undefined,
+    notice: meta?.status === 'superseded'
+      ? `This card is superseded. Read replacement instead: ${meta.supersededBy || '(unspecified)'}`
+      : (meta?.status === 'reverted'
+        ? 'This card is reverted.'
+        : (meta && meta.tier < 3
+          ? `Credibility ★${meta.tier} (${(meta.flags || []).filter((f) => f.sev !== 'info').map((f) => f.code).join('+') || 'needs review'}). Re-verify anchors before citing.`
+          : undefined)),
+    content,
+  };
+}
+
+async function handleWrite(args) {
+  const { norm, abs } = safeResolveRel(args?.rel);
+  const topDir = norm.split('/')[0];
+  if (!norm.endsWith('.md') || !ALLOWED_TOP_DIRS.has(topDir)) {
+    throw new Error('Card path must be inside a category directory and end with .md: ' + norm);
+  }
+  if (!isVaultCard(norm)) {
+    throw new Error('Cannot overwrite index/daily/noise artifact via memory_write: ' + norm);
+  }
+  const kind = String(args?.kind || '').trim().toLowerCase();
+  if (!VALID_KINDS.has(kind)) throw new Error('Invalid kind; allowed: ' + [...VALID_KINDS].join(', '));
+  const title = String(args?.title || '').trim();
+  const appliesWhen = String(args?.applies_when || '').trim();
+  const tags = Array.isArray(args?.tags) ? args.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const body = stripBom(String(args?.body || '')).replace(/\r\n/g, '\n').trim();
+  if (!title || !appliesWhen || tags.length === 0 || !body) {
+    throw new Error('title, tags[], applies_when, and body must all be non-empty');
+  }
+  if (appliesWhen.length < 4 || /^(?:todo|none|null|n\/a|待补充|无)$/i.test(appliesWhen)) {
+    throw new Error('applies_when must specify a concrete applicability condition');
+  }
+  if (/^---\r?\n/.test(body)) {
+    throw new Error('body must not include YAML frontmatter (generated automatically)');
+  }
+
+  const existed = fs.existsSync(abs);
+  if (existed && args?.overwrite !== true) {
+    throw new Error(`Card already exists (${norm}). Use memory_correct or pass overwrite: true.`);
+  }
+
+  let created = localDay();
+  let backupPath;
+  if (existed) {
+    const oldText = fs.readFileSync(abs, 'utf8');
+    const oldFm = parseCard(oldText).fm;
+    if (oldFm?.created) created = String(oldFm.created).slice(0, 10);
+    const bDir = path.join(BACKUP_ROOT, 'mcp-write-' + created + '-' + Date.now());
+    fs.mkdirSync(bDir, { recursive: true });
+    backupPath = path.join(bDir, path.basename(abs));
+    fs.writeFileSync(backupPath, oldText, 'utf8');
+  }
+
+  const today = localDay();
+  const status = ['approved', 'draft', 'pending', 'archived'].includes(args?.status) ? args.status : 'approved';
+  const rawVerifiedAt = String(args?.verified_at ?? '').trim();
+  let verifiedAt = '';
+  let verifiedAtIgnoredDraft = false;
+  if (rawVerifiedAt) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawVerifiedAt)) {
+      throw new Error('verified_at must be a valid YYYY-MM-DD date');
+    }
+    const [vy, vm, vd] = rawVerifiedAt.split('-').map(Number);
+    const dt = new Date(Date.UTC(vy, vm - 1, vd));
+    if (dt.getUTCFullYear() !== vy || dt.getUTCMonth() !== vm - 1 || dt.getUTCDate() !== vd) {
+      throw new Error('verified_at is not a valid calendar date: ' + rawVerifiedAt);
+    }
+    if (status !== 'draft') verifiedAt = rawVerifiedAt;
+    else verifiedAtIgnoredDraft = true;
+  }
+
+  const fmLines = [
+    '---',
+    `kind: ${kind}`,
+    `title: ${yamlScalar(title)}`,
+    `tags: [${tags.map((t) => yamlScalar(t)).join(', ')}]`,
+    `status: ${status}`,
+    `created: ${created}`,
+    `updated: ${today}`,
+    `applies_when: ${yamlScalar(appliesWhen)}`,
+  ];
+  if (args?.not_when) fmLines.push(`not_when: ${yamlScalar(args.not_when)}`);
+  if (verifiedAt) fmLines.push(`verified_at: ${verifiedAt}`);
+  if (args?.evidence) fmLines.push(`evidence: ${yamlScalar(args.evidence)}`);
+  fmLines.push('---');
+
+  const fullText = fmLines.join('\n') + '\n\n' + body + '\n';
+  writeFileAtomic(abs, fullText);
+
+  let verifyReport = null;
+  if (args?.auto_verify !== false) {
+    const vRes = await runTool('memory-verify.mjs', [norm, '--json']);
+    verifyReport = tryJson(vRes.stdout) || { exitCode: vRes.exitCode, raw: vRes.stdout.trim() };
+  }
+  const verifyFailCount = Array.isArray(verifyReport?.fail)
+    ? verifyReport.fail.length
+    : (typeof verifyReport?.exitCode === 'number' && verifyReport.exitCode !== 0 ? 1 : 0);
+  const verifyPassed = verifyReport ? verifyFailCount === 0 : null;
+
+  let indexOut = null;
+  if (args?.auto_index !== false) {
+    if (verifyPassed === false) {
+      indexOut = { skipped: true, reason: 'memory-verify failed; skipped INDEX.md and cache rebuild' };
+    } else {
+      const iRes = await runTool('memory-index.mjs', ['--write']);
+      indexOut = { exitCode: iRes.exitCode, output: (iRes.stdout + ' ' + iRes.stderr).trim() };
+    }
+  }
+
+  const out = {
+    ok: verifyPassed !== false,
+    rel: norm,
+    abs,
+    overwrote: existed,
+    backupPath,
+    verifyPassed,
+    verify: verifyReport,
+    index: indexOut,
+  };
+  if (verifiedAtIgnoredDraft) out.note = 'status=draft omits verified_at automatically.';
+  if (verifyPassed === false) {
+    out.error = `${verifyFailCount} memory-verify FAIL(s); index rebuild skipped. Fix immediately via memory_correct or overwrite.`;
+    out.warning = out.error;
+  }
+  return out;
+}
+
+async function handleCorrect(args) {
+  const { norm, abs } = safeResolveRel(args?.rel);
+  if (!fs.existsSync(abs)) throw new Error('Card not found: ' + norm);
+  const cliArgs = [norm];
+  if (args?.supersede_target) cliArgs.push('--supersede', safeResolveRel(args.supersede_target).norm);
+  if (args?.claim) cliArgs.push('--claim', String(args.claim));
+  if (args?.actual) cliArgs.push('--actual', String(args.actual));
+  if (args?.cmd) cliArgs.push('--cmd', String(args.cmd));
+  if (args?.verify) cliArgs.push('--verify');
+  if (args?.dry) cliArgs.push('--dry');
+
+  const res = await runTool('memory-correct.mjs', cliArgs);
+  if (res.exitCode !== 0) throw new Error('memory-correct failed: ' + (res.stderr || res.stdout).trim());
+  let verifyReport = null;
+  let verifyPassed = null;
+  let indexOut = null;
+  if (!args?.dry) {
+    const vRes = await runTool('memory-verify.mjs', [norm, '--json']);
+    verifyReport = tryJson(vRes.stdout) || { exitCode: vRes.exitCode, raw: vRes.stdout.trim() };
+    const failCount = Array.isArray(verifyReport?.fail)
+      ? verifyReport.fail.length
+      : (typeof verifyReport?.exitCode === 'number' && verifyReport.exitCode !== 0 ? 1 : 0);
+    verifyPassed = failCount === 0;
+    if (args?.rebuild !== false) {
+      if (!verifyPassed) {
+        indexOut = { skipped: true, reason: 'memory-verify failed; skipped INDEX.md and cache rebuild' };
+      } else {
+        const iRes = await runTool('memory-index.mjs', ['--write']);
+        indexOut = { exitCode: iRes.exitCode, output: (iRes.stdout + ' ' + iRes.stderr).trim() };
+      }
+    }
+  }
+  const out = { ok: verifyPassed !== false, rel: norm, output: res.stdout.trim(), verifyPassed, verify: verifyReport, index: indexOut };
+  if (verifyPassed === false) {
+    out.error = 'memory-verify reported FAIL after correction; index rebuild skipped.';
+    out.warning = out.error;
+  }
+  return out;
+}
+
+async function handleVerify(args) {
+  const cliArgs = ['--json'];
+  if (args?.all || !args?.rel) cliArgs.unshift('--all');
+  else cliArgs.unshift(safeResolveRel(args.rel).norm);
+  if (args?.strict) cliArgs.push('--strict');
+
+  const vRes = await runTool('memory-verify.mjs', cliArgs);
+  const out = {
+    exitCode: vRes.exitCode,
+    verify: tryJson(vRes.stdout) || { raw: (vRes.stdout + '\n' + vRes.stderr).trim() },
+  };
+  if (args?.audit) out.audit = summarizeAudit();
+  return out;
+}
+
+async function handleHarvest(args) {
+  const days = Math.max(1, Math.min(Number(args?.days || 1), 30));
+  const limit = Math.max(1, Math.min(Number(args?.limit || 15), 50));
+  const client = ['all', 'claude', 'codex', 'antigravity', 'dsh'].includes(args?.client) ? args.client : 'all';
+  const res = await runTool('memory-harvest.mjs', ['--days', String(days), '--client', client, '--limit', String(limit), '--json']);
+  if (res.exitCode !== 0) throw new Error('memory-harvest failed: ' + (res.stderr || res.stdout).trim());
+  return tryJson(res.stdout) || { raw: res.stdout.trim() };
+}
+
+const TOOLS = [
+  {
+    name: 'memory_index',
+    description: 'Read 00-System/INDEX.md or rebuild INDEX.md, INDEX-full.md, and search cache.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['read', 'rebuild'] },
+        include_audit: { type: 'boolean' },
+        max_chars: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'memory_search',
+    description: 'Search active memory cards with strict/weak synonyms, IDF weighting, and applies_when scoping.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        kind: { type: 'string' },
+        tag: { type: 'string' },
+        include_retired: { type: 'boolean' },
+        limit: { type: 'integer' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'memory_read',
+    description: 'Read full Markdown content and parsed credibility metadata of a vault card.',
+    inputSchema: {
+      type: 'object',
+      properties: { rel: { type: 'string' } },
+      required: ['rel'],
+    },
+  },
+  {
+    name: 'memory_write',
+    description: 'Create or overwrite a memory card (UTF-8 no BOM, enforces applies_when, verifies anchors, rebuilds index on pass).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rel: { type: 'string' },
+        kind: { type: 'string', enum: ['env', 'mistake', 'tool', 'project', 'knowledge', 'relation', 'note', 'system', 'prompt'] },
+        title: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        applies_when: { type: 'string', description: 'Required condition specifying when this card applies.' },
+        body: { type: 'string', description: 'Markdown body without YAML frontmatter.' },
+        status: { type: 'string', enum: ['approved', 'draft', 'pending', 'archived'] },
+        not_when: { type: 'string' },
+        verified_at: { type: 'string', description: 'Optional YYYY-MM-DD date. Only pass after actual verification; omitted for draft/unverified cards.' },
+        evidence: { type: 'string' },
+        overwrite: { type: 'boolean' },
+        auto_verify: { type: 'boolean' },
+        auto_index: { type: 'boolean' },
+      },
+      required: ['rel', 'kind', 'title', 'tags', 'applies_when', 'body'],
+    },
+  },
+  {
+    name: 'memory_correct',
+    description: 'Prepend an immutable dated correction block or mark a card superseded (never deletes original text).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rel: { type: 'string' },
+        claim: { type: 'string' },
+        actual: { type: 'string' },
+        cmd: { type: 'string' },
+        verify: { type: 'boolean' },
+        supersede_target: { type: 'string' },
+        rebuild: { type: 'boolean' },
+        dry: { type: 'boolean' },
+      },
+      required: ['rel'],
+    },
+  },
+  {
+    name: 'memory_verify',
+    description: 'Verify file paths, line numbers, card counts, and superseded_by links across one or all cards.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rel: { type: 'string' },
+        all: { type: 'boolean' },
+        strict: { type: 'boolean' },
+        audit: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'memory_harvest',
+    description: 'Scan recent Claude Code, Codex, Antigravity, and DSH sessions for missed card candidates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'integer' },
+        client: { type: 'string', enum: ['all', 'claude', 'codex', 'antigravity', 'dsh'] },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+];
+
+async function dispatch(req) {
+  const { id, method, params } = req;
+  if (id === undefined || id === null) return;
+  try {
+    if (method === 'initialize') {
+      const requested = params?.protocolVersion;
+      const protocolVersion = ['2024-11-05', '2025-03-26', '2025-06-18'].includes(requested) ? requested : '2024-11-05';
+      return sendResult(id, {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+        serverInfo: { name: 'memory-vault', version: PKG_VERSION },
+      });
+    }
+    if (method === 'ping') return sendResult(id, {});
+    if (method === 'tools/list') return sendResult(id, { tools: TOOLS });
+    if (method === 'resources/list') {
+      return sendResult(id, {
+        resources: [{ uri: 'memory://index', name: 'Memory Vault INDEX.md', description: 'Vault summary & routes', mimeType: 'text/markdown' }],
+      });
+    }
+    if (method === 'resources/templates/list') {
+      return sendResult(id, {
+        resourceTemplates: [{ uriTemplate: 'memory://card/{rel}', name: 'Memory Card', description: 'Read a card inside the vault', mimeType: 'text/markdown' }],
+      });
+    }
+    if (method === 'resources/read') {
+      const uri = String(params?.uri || '');
+      let rel = '';
+      if (uri === 'memory://index') rel = '00-System/INDEX.md';
+      else if (uri.startsWith('memory://card/')) {
+        try {
+          rel = decodeURIComponent(uri.slice('memory://card/'.length));
+        } catch {
+          return sendError(id, -32602, 'Invalid resource URI encoding: ' + uri);
+        }
+      } else return sendError(id, -32602, 'Unknown resource URI: ' + uri);
+      const { abs } = safeResolveRel(rel);
+      if (!fs.existsSync(abs)) return sendError(id, -32002, 'Resource not found: ' + uri);
+      return sendResult(id, { contents: [{ uri, mimeType: 'text/markdown', text: stripBom(fs.readFileSync(abs, 'utf8')) }] });
+    }
+    if (method === 'tools/call') {
+      const name = String(params?.name || '');
+      const args = params?.arguments || {};
+      const handlers = {
+        memory_index: handleIndex,
+        memory_search: handleSearch,
+        memory_read: handleRead,
+        memory_write: handleWrite,
+        memory_correct: handleCorrect,
+        memory_verify: handleVerify,
+        memory_harvest: handleHarvest,
+      };
+      const fn = handlers[name];
+      if (!fn) return sendError(id, -32601, 'Unknown tool: ' + name);
+      try {
+        const res = await fn(args);
+        return sendResult(id, {
+          ...(res && res.ok === false ? { isError: true } : {}),
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        });
+      } catch (toolErr) {
+        return sendResult(id, {
+          isError: true,
+          content: [{ type: 'text', text: toolErr?.message || String(toolErr) }],
+        });
+      }
+    }
+    return sendError(id, -32601, 'Unsupported method: ' + method);
+  } catch (err) {
+    return sendError(id, -32603, err?.message || String(err));
+  }
+}
+
+let buf = '';
+let queue = Promise.resolve();
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch {
+      sendError(null, -32700, 'Parse error');
+      continue;
+    }
+    queue = queue.then(() => dispatch(msg));
+  }
+});
+process.stdin.on('end', () => {
+  if (buf.trim()) {
+    try {
+      const msg = JSON.parse(buf.trim());
+      queue = queue.then(() => dispatch(msg));
+    } catch {
+      sendError(null, -32700, 'Parse error');
+    }
+  }
+  queue.finally(() => process.exit(0));
+});

@@ -1,0 +1,5 @@
+*.bak*
+*.tmp
+.cache/
+.DS_Store
+Thumbs.db

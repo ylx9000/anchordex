@@ -1,0 +1,58 @@
+{
+  "name": "anchordex",
+  "version": "1.0.0-beta",
+  "description": "AnchorDex — On-demand, self-verifying Markdown Memory Vault (Skill + MCP + Hooks) with applies_when scoping, abstention-first auto-recall, anchor checks, and cross-agent sharing.",
+  "type": "module",
+  "license": "MIT",
+  "author": "ylx9000",
+  "homepage": "https://github.com/ylx9000/anchordex",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ylx9000/anchordex.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ylx9000/anchordex/issues"
+  },
+  "files": [
+    "SKILL.md",
+    "plugin.json",
+    "hooks.json",
+    "mcp_config.json.template",
+    "assets/",
+    "references/",
+    "rules/",
+    "scripts/",
+    "templates/",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "anchordex-mcp": "./scripts/memory-mcp-server.mjs",
+    "anchordex-install": "./scripts/install.mjs",
+    "memory-vault-mcp": "./scripts/memory-mcp-server.mjs",
+    "memory-vault-install": "./scripts/install.mjs"
+  },
+  "scripts": {
+    "install:agent": "node ./scripts/install.mjs --target auto",
+    "status": "node ./scripts/install.mjs --status",
+    "check": "node ./scripts/ci-check.mjs",
+    "test": "node ./tests/test-suite.mjs",
+    "test:eval": "node ./tests/test-search-eval.mjs"
+  },
+  "keywords": [
+    "agent-skills",
+    "mcp",
+    "memory",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "cursor",
+    "markdown",
+    "knowledge-base"
+  ]
+}

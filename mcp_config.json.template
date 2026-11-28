@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "memory-vault": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/anchordex/scripts/memory-mcp-server.mjs"
+      ],
+      "env": {
+        "MEMORY_VAULT_DIR": "~/.memory-vault"
+      }
+    }
+  }
+}

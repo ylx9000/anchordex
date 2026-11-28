@@ -1,0 +1,4 @@
+[
+  ["Writing, verifying, correcting, or archiving memory cards", "00-System/memory-vault-card-format.md", "On demand · format & rules"],
+  ["UTF-8 BOM errors in PowerShell 5.1 scripts", "08-Mistakes/example-bom-encoding-trap.md", "On demand · .ps1 encoding"]
+]

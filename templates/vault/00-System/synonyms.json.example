@@ -1,0 +1,9 @@
+{
+  "strict": [
+    ["my-service", "svc-alias"]
+  ],
+  "weak": {
+    "deploy": ["release", "rollout"]
+  },
+  "generic": ["docker", "kubernetes"]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "memory-vault",
+  "displayName": "AnchorDex",
+  "version": "1.0.0-beta",
+  "description": "AnchorDex — On-demand, self-verifying Markdown Memory Vault with applies_when scoping, abstention-first auto-recall, anchor verification, immutable corrections, and cross-agent sharing.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "ylx9000",
+    "url": "https://github.com/ylx9000"
+  },
+  "homepage": "https://github.com/ylx9000/anchordex",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ylx9000/anchordex.git"
+  },
+  "suggestedPrompts": [
+    "Search the Memory Vault for relevant pitfalls before debugging this issue",
+    "Save this verified environment fact as a scoped memory card and verify anchors",
+    "Run memory_harvest to extract missed learnings from recent sessions"
+  ]
+}
