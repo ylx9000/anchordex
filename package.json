@@ -1,6 +1,6 @@
 {
   "name": "anchordex",
-  "version": "1.0.0-beta.2",
+  "version": "1.0.0",
   "description": "AnchorDex — On-demand, self-verifying Markdown Memory Vault (Skill + MCP + Hooks) with applies_when scoping, abstention-first auto-recall, anchor checks, and cross-agent sharing.",
   "type": "module",
   "license": "MIT",

@@ -26,9 +26,14 @@ async function main() {
   let input = {};
   try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
 
-  if (/[\\/]subagents[\\/]/i.test(String(input.transcriptPath || ''))) return outEmpty();
+  const transcriptPath = String(input.transcriptPath || input.transcript_path || '');
+  if (/[\\/]subagents[\\/]/i.test(transcriptPath)) return outEmpty();
 
-  const prompt = extractUserPrompt(input.lastUserInput);
+  const isClaude = process.argv.includes('--claude') ||
+    (!input.conversationId && !input.hookEventName && input.lastUserInput === undefined &&
+      Boolean(input.session_id || input.hook_event_name || input.prompt !== undefined));
+  const rawPrompt = input.lastUserInput !== undefined ? input.lastUserInput : input.prompt;
+  const prompt = extractUserPrompt(rawPrompt);
   if (
     prompt.length < 6 ||
     /^(ok|yes|no|continue|go ahead|sounds good|thanks|好|好的|行|可以|是|嗯|谢谢|继续)[!！。.\s]*$/i.test(prompt)
@@ -36,7 +41,7 @@ async function main() {
     return outEmpty();
   }
 
-  const convId = normalizeConvId(input.conversationId);
+  const convId = normalizeConvId(input.conversationId || input.session_id);
   const preFile = path.join(STATE_DIR, `pre-${convId}.json`);
   const hash = crypto.createHash('sha1').update(prompt).digest('hex').slice(0, 16);
   try {
@@ -58,10 +63,10 @@ async function main() {
     lines.push(`- ${star} \`${r.rel}\`: ${r.title.slice(0, 60)}${aw}`);
   }
 
-  process.stdout.write(JSON.stringify({
-    injectSteps: [{ systemMessage: { systemMessage: lines.join('\n') } }],
-    terminationBehavior: '',
-  }));
+  const out = isClaude
+    ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: lines.join('\n') } }
+    : { injectSteps: [{ systemMessage: { systemMessage: lines.join('\n') } }], terminationBehavior: '' };
+  process.stdout.write(JSON.stringify(out));
 }
 
 main().catch(() => outEmpty());

@@ -17,7 +17,7 @@ async function main() {
   let input = {};
   try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
 
-  const args = input?.toolCall?.args || {};
+  const args = input?.toolCall?.args || input?.tool_input || {};
   const target = String(args.Path || args.path || args.TargetFile || args.AbsolutePath || args.file_path || args.target_file || '').trim();
   if (!target) return outEmpty();
 
@@ -39,7 +39,7 @@ async function main() {
   }
 
   if (isVaultCard(rel)) {
-    const convId = normalizeConvId(input.conversationId);
+    const convId = normalizeConvId(input.conversationId || input.session_id);
     try {
       const stateFile = path.join(STATE_DIR, `${convId}.json`);
       let touched = [];

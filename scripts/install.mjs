@@ -15,14 +15,16 @@ const MAX_BACKUPS = 3;
 
 const argv = process.argv.slice(2);
 function printHelp() {
-  console.log(`Usage: node scripts/install.mjs [--target antigravity|codex|claude|cursor|dsh|skill|auto|all] [--vault <dir>] [--skill-dir <dir>] [--uninstall] [--dry-run] [--no-mcp] [--status]
+  console.log(`Usage: node scripts/install.mjs [--target antigravity|codex|claude|cursor|dsh|skill|auto|all] [--vault <dir>] [--skill-dir <dir>] [--uninstall] [--dry-run] [--no-mcp] [--no-hooks] [--with-hooks] [--status]
 
 Options:
   --target      Target agent framework (default: antigravity; use "auto" to target detected clients)
   --vault       Memory vault root directory (default: ~/.memory-vault)
   --skill-dir   Custom target directory when --target skill is used
-  --uninstall   Remove AnchorDex skill/plugin & MCP entries without deleting the vault data
+  --uninstall   Remove AnchorDex skill/plugin, hooks, & MCP entries without deleting the vault data
   --no-mcp      Install skill & scripts only without modifying MCP config files
+  --no-hooks    Skip registering lifecycle hooks in client config files (e.g. ~/.claude/settings.json)
+  --with-hooks  Explicitly enable client lifecycle hooks (default when supported)
   --dry-run     Print planned actions without writing or deleting files
   --status      Read-only cross-client installation & vault alignment report`);
 }
@@ -41,6 +43,7 @@ function ARGV_SAFE(i) { return i + 1 < argv.length && !argv[i + 1].startsWith('-
 const TARGET = argOf('--target', 'antigravity').toLowerCase();
 const DRY = argv.includes('--dry-run');
 const NO_MCP = argv.includes('--no-mcp');
+const NO_HOOKS = argv.includes('--no-hooks');
 const STATUS = argv.includes('--status');
 const UNINSTALL = argv.includes('--uninstall');
 const RAW_VAULT = argOf('--vault', '');
@@ -230,6 +233,56 @@ function getClaudeMcpPath() {
   return base ? path.join(base, '.claude.json') : path.join(HOME, '.claude.json');
 }
 
+function getClaudeSettingsPath() {
+  const base = getClaudeBaseDir() || path.join(HOME, '.claude');
+  return path.join(base, 'settings.json');
+}
+
+const ANCHORDEX_HOOK_CMD_RE = /memory-vault[\\/]scripts[\\/]hook-(?:session-start|pre-invocation|post-tool|stop)\.mjs/;
+
+function isAnchorDexHookEntry(h) {
+  return Boolean(h && typeof h.command === 'string' && ANCHORDEX_HOOK_CMD_RE.test(h.command));
+}
+
+function hasAnchorDexClaudeHooks(settingsObj) {
+  const hooks = settingsObj?.hooks;
+  if (!hooks || typeof hooks !== 'object') return false;
+  for (const groups of Object.values(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const g of groups) {
+      if (isAnchorDexHookEntry(g)) return true;
+      if (Array.isArray(g?.hooks) && g.hooks.some(isAnchorDexHookEntry)) return true;
+    }
+  }
+  return false;
+}
+
+function stripAnchorDexClaudeHooks(settingsObj) {
+  if (!settingsObj || typeof settingsObj !== 'object' || !settingsObj.hooks || typeof settingsObj.hooks !== 'object') {
+    return false;
+  }
+  let changed = false;
+  for (const [ev, groups] of Object.entries(settingsObj.hooks)) {
+    if (!Array.isArray(groups)) continue;
+    const nextGroups = [];
+    for (const g of groups) {
+      if (!g || typeof g !== 'object') { nextGroups.push(g); continue; }
+      if (isAnchorDexHookEntry(g)) { changed = true; continue; }
+      if (Array.isArray(g.hooks)) {
+        const filtered = g.hooks.filter((h) => !isAnchorDexHookEntry(h));
+        if (filtered.length !== g.hooks.length) changed = true;
+        if (filtered.length > 0) nextGroups.push({ ...g, hooks: filtered });
+      } else {
+        nextGroups.push(g);
+      }
+    }
+    if (nextGroups.length > 0) settingsObj.hooks[ev] = nextGroups;
+    else delete settingsObj.hooks[ev];
+  }
+  if (Object.keys(settingsObj.hooks).length === 0) delete settingsObj.hooks;
+  return changed;
+}
+
 function detectClients() {
   const found = [];
   const claudeBase = getClaudeBaseDir() || path.join(HOME, '.claude');
@@ -390,25 +443,28 @@ function printStatus() {
 
   {
     const skillOk = fs.existsSync(path.join(agyDir, 'skills', 'memory-vault', 'SKILL.md'));
+    const hooksOk = fs.existsSync(path.join(agyDir, 'hooks.json'));
     const mcp = readJsonSafe(path.join(agyDir, 'mcp_config.json'));
     const srv = mcp?.mcpServers?.['memory-vault'] || mcp?.mcpServers?.memory_vault;
     const mcpVault = srv?.env?.MEMORY_VAULT_DIR ? resolveHome(srv.env.MEMORY_VAULT_DIR) : '';
     const cfgVault = readPluginConfigVault(agyDir);
-    clients.push({ name: 'Antigravity', skillOk, mcpState: srv ? 'registered' : 'not registered', mcpVault, cfgVault });
+    clients.push({ name: 'Antigravity', skillOk, mcpState: srv ? 'registered' : 'not registered', hooksState: hooksOk ? 'yes' : 'no', mcpVault, cfgVault });
   }
   {
     const skillOk = fs.existsSync(path.join(claudeDir, 'SKILL.md'));
+    const settings = readJsonSafe(getClaudeSettingsPath());
+    const hooksOk = hasAnchorDexClaudeHooks(settings);
     const mcp = readJsonSafe(claudeMcpFile);
     const srv = mcp?.mcpServers?.memory_vault || mcp?.mcpServers?.['memory-vault'];
     const mcpVault = srv?.env?.MEMORY_VAULT_DIR ? resolveHome(srv.env.MEMORY_VAULT_DIR) : '';
     const cfgVault = readPluginConfigVault(claudeDir);
-    clients.push({ name: 'Claude Code', skillOk, mcpState: srv ? 'registered' : 'not registered', mcpVault, cfgVault });
+    clients.push({ name: 'Claude Code', skillOk, mcpState: srv ? 'registered' : 'not registered', hooksState: hooksOk ? 'yes' : 'no', mcpVault, cfgVault });
   }
   {
     const skillOk = fs.existsSync(path.join(codexDir, 'SKILL.md'));
     const cInfo = inspectCodexMcp(path.join(HOME, '.codex', 'config.toml'));
     const cfgVault = readPluginConfigVault(codexDir);
-    clients.push({ name: 'Codex CLI', skillOk, mcpState: cInfo.registered ? 'registered' : 'not registered', mcpVault: cInfo.vaultDir, cfgVault });
+    clients.push({ name: 'Codex CLI', skillOk, mcpState: cInfo.registered ? 'registered' : 'not registered', hooksState: 'N/A (Skill+MCP)', mcpVault: cInfo.vaultDir, cfgVault });
   }
   {
     const skillOk = fs.existsSync(path.join(cursorDir, 'SKILL.md'));
@@ -416,12 +472,12 @@ function printStatus() {
     const srv = mcp?.mcpServers?.memory_vault || mcp?.mcpServers?.['memory-vault'];
     const mcpVault = srv?.env?.MEMORY_VAULT_DIR ? resolveHome(srv.env.MEMORY_VAULT_DIR) : '';
     const cfgVault = readPluginConfigVault(cursorDir);
-    clients.push({ name: 'Cursor', skillOk, mcpState: srv ? 'registered' : 'not registered', mcpVault, cfgVault });
+    clients.push({ name: 'Cursor', skillOk, mcpState: srv ? 'registered' : 'not registered', hooksState: 'N/A (Skill+MCP)', mcpVault, cfgVault });
   }
   {
     const skillOk = fs.existsSync(path.join(dshDir, 'SKILL.md'));
     const cfgVault = readPluginConfigVault(dshDir);
-    clients.push({ name: 'DSH', skillOk, mcpState: 'N/A (CLI/Skill)', mcpVault: '', cfgVault });
+    clients.push({ name: 'DSH', skillOk, mcpState: 'N/A (CLI/Skill)', hooksState: 'N/A (CLI/Skill)', mcpVault: '', cfgVault });
   }
 
   const installedVaults = [];
@@ -459,7 +515,7 @@ function printStatus() {
     const warnTag = c.splitBrain
       ? ` [MISMATCH: MCP=${c.mcpVault} vs CLI=${c.cfgVault}]`
       : (mismatch ? ` [MISMATCH: expected ${refVault}]` : '');
-    console.log(`- ${c.name}: skill=${c.skillOk ? 'yes' : 'no'}, mcp=${c.mcpState}, vault=${c.resolvedVault}${warnTag}`);
+    console.log(`- ${c.name}: skill=${c.skillOk ? 'yes' : 'no'}, mcp=${c.mcpState}, hooks=${c.hooksState}, vault=${c.resolvedVault}${warnTag}`);
   }
   if (hasMismatch) {
     console.log('\nWarning: Vault path mismatch detected across clients. Re-run install.mjs with a unified --vault <dir>.');
@@ -516,6 +572,14 @@ function installSkillBundle(destDir) {
   syncPluginConfig(destDir);
 }
 
+// Note: On Windows cmd.exe / CreateProcess, double quotes protect spaces,
+// though literal "%" characters in paths remain subject to cmd.exe env expansion.
+function quoteCmdArg(p) {
+  const s = String(p).replace(/^["']|["']$/g, '');
+  if (process.platform === 'win32') return `"${s.replace(/"/g, '\\"')}"`;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 function installAntigravity() {
   const dest = path.join(HOME, '.gemini', 'config', 'plugins', 'memory-vault');
   console.log(`[antigravity] Installing plugin -> ${dest}`);
@@ -529,29 +593,26 @@ function installAntigravity() {
   }
   copyFileSafe(path.join(REPO_ROOT, 'package.json'), path.join(dest, 'package.json'));
 
-  const hooksObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'hooks.json'), 'utf8'));
-  const quoteArg = (p) => {
-    const s = String(p).replace(/^["']|["']$/g, '');
-    if (process.platform === 'win32') return `"${s.replace(/"/g, '\\"')}"`;
-    return `'${s.replace(/'/g, "'\\''")}'`;
-  };
-  const nodeExe = quoteArg(process.execPath);
-  const patchCmd = (c) => {
-    const withScript = String(c).replace(/(["']?)\.\/(scripts\/[^\s"']+)\1/g, (_, _q, rel) =>
-      quoteArg(path.join(dest, rel.replace(/\//g, path.sep))),
-    );
-    return withScript.replace(/^(["']?)node\1\s+/, `${nodeExe} `);
-  };
-  for (const entry of Object.values(hooksObj)) {
-    for (const arr of Object.values(entry)) {
-      if (!Array.isArray(arr)) continue;
-      for (const h of arr) {
-        if (h.command) h.command = patchCmd(h.command);
-        if (Array.isArray(h.hooks)) for (const ih of h.hooks) if (ih.command) ih.command = patchCmd(ih.command);
+  if (!NO_HOOKS) {
+    const hooksObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'hooks.json'), 'utf8'));
+    const nodeExe = quoteCmdArg(process.execPath);
+    const patchCmd = (c) => {
+      const withScript = String(c).replace(/(["']?)\.\/(scripts\/[^\s"']+)\1/g, (_, _q, rel) =>
+        quoteCmdArg(path.join(dest, rel.replace(/\//g, path.sep))),
+      );
+      return withScript.replace(/^(["']?)node\1\s+/, `${nodeExe} `);
+    };
+    for (const entry of Object.values(hooksObj)) {
+      for (const arr of Object.values(entry)) {
+        if (!Array.isArray(arr)) continue;
+        for (const h of arr) {
+          if (h.command) h.command = patchCmd(h.command);
+          if (Array.isArray(h.hooks)) for (const ih of h.hooks) if (ih.command) ih.command = patchCmd(ih.command);
+        }
       }
     }
+    if (!DRY) writeFileAtomic(path.join(dest, 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n');
   }
-  if (!DRY) writeFileAtomic(path.join(dest, 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n');
   syncPluginConfig(dest);
 
   if (!NO_MCP) {
@@ -585,11 +646,48 @@ function unregisterJsonMcp(mcpPath, label) {
   writeJsonSafe(mcpPath, cur);
 }
 
+function registerClaudeHooks(skillDir) {
+  const settingsPath = getClaudeSettingsPath();
+  let cur = readJsonSafe(settingsPath, { throwOnCorrupt: true });
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) cur = {};
+  stripAnchorDexClaudeHooks(cur);
+  cur.hooks = (cur.hooks && typeof cur.hooks === 'object' && !Array.isArray(cur.hooks)) ? cur.hooks : {};
+
+  const nodeExe = quoteCmdArg(process.execPath);
+  const cmdFor = (scriptName) => `${nodeExe} ${quoteCmdArg(path.join(skillDir, 'scripts', scriptName))} --claude`;
+  const mappings = [
+    ['SessionStart', '*', 'hook-session-start.mjs', 10],
+    ['UserPromptSubmit', '*', 'hook-pre-invocation.mjs', 8],
+    ['PostToolUse', 'Write|Edit|MultiEdit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', 'hook-post-tool.mjs', 15],
+    ['Stop', '*', 'hook-stop.mjs', 15],
+  ];
+  for (const [ev, matcher, scriptName, timeout] of mappings) {
+    if (!Array.isArray(cur.hooks[ev])) cur.hooks[ev] = [];
+    cur.hooks[ev].push({
+      matcher,
+      hooks: [{ type: 'command', command: cmdFor(scriptName), timeout }],
+    });
+  }
+  console.log(`[claude] Registering lifecycle hooks in ${settingsPath}`);
+  writeJsonSafe(settingsPath, cur);
+}
+
+function unregisterClaudeHooks() {
+  const settingsPath = getClaudeSettingsPath();
+  if (!fs.existsSync(settingsPath)) return;
+  const cur = readJsonSafe(settingsPath, { throwOnCorrupt: true });
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return;
+  if (!stripAnchorDexClaudeHooks(cur)) return;
+  console.log(`[claude] Removing AnchorDex lifecycle hooks from ${settingsPath}`);
+  writeJsonSafe(settingsPath, cur);
+}
+
 function installClaude() {
   const claudeConfigBase = getClaudeBaseDir();
   const skillDir = path.join(claudeConfigBase || path.join(HOME, '.claude'), 'skills', 'memory-vault');
   installSkillBundle(skillDir);
   if (!NO_MCP) registerJsonMcp(getClaudeMcpPath(), skillDir, 'claude', 'claude');
+  if (!NO_HOOKS) registerClaudeHooks(skillDir);
 }
 
 function installCursor() {
@@ -599,7 +697,7 @@ function installCursor() {
 }
 
 function tomlString(val) {
-  return JSON.stringify(String(val));
+  return JSON.stringify(String(val)).replace(/\x7f/g, '\\u007f');
 }
 
 function installCodex() {
@@ -646,6 +744,7 @@ function uninstallClaude() {
   const claudeConfigBase = getClaudeBaseDir();
   removeDirSafe(path.join(claudeConfigBase || path.join(HOME, '.claude'), 'skills', 'memory-vault'), 'claude');
   if (!NO_MCP) unregisterJsonMcp(getClaudeMcpPath(), 'claude');
+  if (!NO_HOOKS) unregisterClaudeHooks();
 }
 
 function uninstallCursor() {

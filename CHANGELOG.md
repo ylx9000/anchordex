@@ -2,6 +2,25 @@
 
 All notable changes to AnchorDex are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v1.0.0] - 2026-12-01
+
+First General Availability (GA) release of **AnchorDex**, consolidating the `v1.0.0-beta.2` security hardening with MCP `2025-11-25` protocol negotiation, official Tool Annotations, writer-preferring RWLock concurrency, in-process search acceleration, and native cross-client Hooks support.
+
+### Added & Changed
+
+- **MCP Protocol & Tool Annotations (`memory-mcp-server.mjs`)**:
+  - Extended `initialize` `protocolVersion` negotiation to `['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']`, defaulting unknown versions to `'2025-06-18'` while keeping `'2024-11-05'` compatibility and `-32600` batch rejection.
+  - Added MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 7 tools (`memory_search`, `memory_read`, `memory_verify`, `memory_harvest` marked `readOnlyHint: true`; `memory_index`, `memory_write`, `memory_correct` marked `readOnlyHint: false`).
+- **Writer-Preferring RWLock & In-Process Read Acceleration**:
+  - Upgraded MCP dispatch to a zero-dependency writer-preferring RWLock (`withReadLock` / `withWriteLock`), preventing read queries from observing intermediate multi-file write states while allowing concurrent read execution and non-blocking metadata responses.
+  - Wired `handleSearch()` to invoke `searchMemory()` in-process (matching CLI output without Node subprocess cold-start overhead) while preserving subprocess isolation for `memory_verify`, `memory_harvest`, `memory_correct`, and `memory_index --write`.
+- **Cross-Client Lifecycle Hooks & TOML Compliance (`install.mjs`, `hook-*.mjs`)**:
+  - Added native Claude Code hook registration (`SessionStart`, `UserPromptSubmit`, `PostToolUse` with `Write|Edit|MultiEdit`, `Stop`) in `~/.claude/settings.json` with idempotent updates, backup retention, and clean `--uninstall` rollback preserving user-defined hooks (plus `--no-hooks` / `--with-hooks` flags).
+  - Updated all 4 hook scripts (`hook-session-start.mjs`, `hook-pre-invocation.mjs`, `hook-post-tool.mjs`, `hook-stop.mjs`) to handle both Antigravity (`conversationId`, `lastUserInput`, `toolCall`, `injectSteps`, `decision: 'continue'`) and Claude Code (`session_id`, `prompt`, `tool_input`, `stop_hook_active`, `hookSpecificOutput`, `decision: 'block'`) payloads.
+  - Added `U+007F` (`\u007f`) DEL escaping in `tomlString()`, updated `--status` to display per-client hook capabilities, and documented the client compatibility matrix in `README.md` and `README.zh-CN.md`.
+- **Testing**:
+  - Added GA regression tests in `tests/test-suite.mjs` covering MCP `2025-11-25` negotiation, Tool Annotations, RWLock read/write barrier consistency, in-process search parity, Claude Code hook payloads & `settings.json` rollback, and `tomlString` DEL escaping.
+
 ## [v1.0.0-beta.2] - 2026-12-01
 
 Security hardening, protocol & parser resilience, read/write concurrency separation, and regression test coverage across all scripts and hooks.

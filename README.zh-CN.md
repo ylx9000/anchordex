@@ -62,13 +62,16 @@ AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CL
 
 ### 支持框架
 
-| 客户端 | 安装路径（`install.mjs`） | MCP 注册方式 | Vault 路径对齐方式 |
-| --- | --- | --- | --- |
-| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | `mcp_config.json` + 4 个 Hook | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Claude Code** | `~/.claude/skills/memory-vault` | `~/.claude.json`（`mcpServers.memory_vault`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Codex CLI** | `~/.codex/skills/memory-vault` | `~/.codex/config.toml`（`[mcp_servers.memory_vault]`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Cursor** | `~/.cursor/skills/memory-vault` | `~/.cursor/mcp.json`（`mcpServers.memory_vault`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **DSH** | `~/.dsh/skills/memory-vault` | 原生 Skill / CLI 工具 | `plugin-config.json` |
+| 客户端 | 安装路径（`install.mjs`） | 支持层级 | MCP 与 Hooks 注册方式 | Vault 路径对齐方式 |
+| --- | --- | --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + 插件内 `hooks.json`（`SessionStart`、`PreInvocation`、`PostToolUse`、`Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json`（`mcpServers.memory_vault`）+ `~/.claude/settings.json`（`SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml`（`[mcp_servers.memory_vault]`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json`（`mcpServers.memory_vault`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | 原生 Skill / CLI 工具 | `plugin-config.json` |
+
+> [!NOTE]
+> Antigravity 原生读取插件目录下的 `~/.gemini/config/plugins/memory-vault/hooks.json`。Codex CLI、Cursor 与 DSH 当前仅安装 Skill + MCP/CLI 层，不自动挂载 Hooks；如需跳过注册 `~/.claude/settings.json` 或 `hooks.json`，可附加 `--no-hooks`。
 
 所有卡片写入、索引重建、纠错修订与配置文件更新均通过 `writeFileAtomic()` 完成（同目录唯一临时文件 + `renameSync` 及文件锁退避重试），确保多端并发访问时不产生半截文件。
 
