@@ -1,7 +1,7 @@
 {
   "name": "memory-vault",
   "displayName": "AnchorDex",
-  "version": "1.0.0-beta",
+  "version": "1.0.0-beta.2",
   "description": "AnchorDex — On-demand, self-verifying Markdown Memory Vault with applies_when scoping, abstention-first auto-recall, anchor verification, immutable corrections, and cross-agent sharing.",
   "logo": "assets/logo.svg",
   "author": {

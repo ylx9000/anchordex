@@ -20,7 +20,7 @@ const retiredCards = cards.filter((c) => c.isRetired);
 const t1 = cards.filter((c) => c.tier === 1);
 const t2 = cards.filter((c) => c.tier === 2);
 const t3 = cards.filter((c) => c.tier === 3);
-const codes = {};
+const codes = Object.create(null);
 for (const c of cards) for (const f of c.flags) codes[f.code] = (codes[f.code] || 0) + 1;
 
 const cov = {

@@ -102,6 +102,10 @@ if (isMainModule(import.meta.url)) {
     console.log('Usage: node memory-correct.mjs <card-rel-path> --claim "..." --actual "..." [--cmd "..."] [--supersede <new-card>] [--verify] [--dry] [--rebuild]');
     process.exit(2);
   }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(DATE)) {
+    console.error('Invalid --date value (expected YYYY-MM-DD): ' + DATE);
+    process.exit(2);
+  }
   let rel, abs;
   try {
     ({ norm: rel, abs } = safeResolveRel(TARGET));

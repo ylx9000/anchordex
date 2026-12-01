@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VAULT, isVaultCard, normalizeConvId } from './memory-lib.mjs';
+import { VAULT, isVaultCard, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, '..');
@@ -22,28 +22,31 @@ async function main() {
   if (!target) return outEmpty();
 
   const abs = path.resolve(target);
-  const cmpAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
-  const cmpVault = process.platform === 'win32' ? VAULT.toLowerCase() : VAULT;
-  if (!cmpAbs.startsWith(cmpVault + path.sep) || !cmpAbs.endsWith('.md')) return outEmpty();
+  if (!abs.toLowerCase().endsWith('.md')) return outEmpty();
 
-  const rel = path.relative(VAULT, abs).replace(/\\/g, '/');
-  if (fs.existsSync(abs)) {
-    const buf = fs.readFileSync(abs);
+  const rawRel = path.relative(VAULT, abs).replace(/\\/g, '/');
+  let rel, safeAbs;
+  try {
+    ({ norm: rel, abs: safeAbs } = safeResolveRel(rawRel, VAULT));
+  } catch {
+    return outEmpty();
+  }
+  if (fs.existsSync(safeAbs)) {
+    const buf = fs.readFileSync(safeAbs);
     if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
-      fs.writeFileSync(abs, buf.subarray(3));
+      writeFileAtomic(safeAbs, buf.subarray(3));
     }
   }
 
   if (isVaultCard(rel)) {
     const convId = normalizeConvId(input.conversationId);
     try {
-      fs.mkdirSync(STATE_DIR, { recursive: true });
       const stateFile = path.join(STATE_DIR, `${convId}.json`);
       let touched = [];
       try { touched = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
       if (!Array.isArray(touched)) touched = [];
       if (!touched.includes(rel)) touched.push(rel);
-      fs.writeFileSync(stateFile, JSON.stringify(touched), 'utf8');
+      writeFileAtomic(stateFile, JSON.stringify(touched));
     } catch {}
   }
 

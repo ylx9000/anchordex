@@ -79,7 +79,7 @@ const expandPath = (p) => {
   return q.replace(/\//g, path.sep);
 };
 
-const driveOk = {};
+const driveOk = Object.create(null);
 function isFsPath(raw) {
   const r = expandPath(String(raw));
   if (/%[A-Za-z_][A-Za-z0-9_]*%|\$env:/i.test(r)) return 'unresolved';
@@ -186,7 +186,7 @@ function verifyCard(rel, facts) {
   };
 
   // 1) file:line anchors
-  const seenFl = {};
+  const seenFl = Object.create(null);
   let m;
   const RE_FL = /([\w.\-\/\\]+\.(?:md|mjs|cjs|js|ts|json|ya?ml|ps1|py|go|rs|sh|cfg|txt|log|ini))\s*[:：]\s*(\d+)(?:\s*[-–~至]\s*(\d+))?/g;
   while ((m = RE_FL.exec(body))) {
@@ -258,7 +258,7 @@ function verifyCard(rel, facts) {
     const before = line.slice(0, col);
     return /(--(json-)?out|--output|--save|--dest|Out-File|Set-Content|-o)[\s=]+["'`]?$/.test(before) || /[^<>]>[\s]*["'`]?$/.test(before);
   };
-  const seenP = {};
+  const seenP = Object.create(null);
   P_START.lastIndex = 0;
   while ((m = P_START.exec(body))) {
     const long = longRaw(m.index);
@@ -286,7 +286,7 @@ function verifyCard(rel, facts) {
   const SNAP_AFTER = /^[^\n]{0,20}?(当时|快照|旧值|原先|旧记|改前|当日|不是现状|非现状|snapshot|as of)/i;
   const reCards = /知识卡\s*(\d[\d,]{1,4})\s*张|(\d[\d,]{1,4})\s*张知识卡|\b(\d[\d,]{1,4})\s+vault\s+cards\b/gi;
   let mc;
-  const seenCnt = {};
+  const seenCnt = Object.create(null);
   while ((mc = reCards.exec(body))) {
     const v = num(mc[1] || mc[2] || mc[3]);
     if (seenCnt[v]++) continue;

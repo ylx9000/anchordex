@@ -38,17 +38,50 @@ export function resolveUserPath(p) {
   return path.resolve(s);
 }
 
+function normalizePathForCmp(p) {
+  const resolved = path.resolve(p);
+  return (process.platform === 'win32' || process.platform === 'darwin')
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+function isUnderRoot(target, root) {
+  const cmpTarget = normalizePathForCmp(target);
+  const cmpRoot = normalizePathForCmp(root);
+  if (cmpTarget === cmpRoot) return false;
+  const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
+  return cmpTarget.startsWith(prefix);
+}
+
 function realpathNearest(targetPath) {
   const parts = [];
   let cur = path.resolve(targetPath);
-  while (!fs.existsSync(cur)) {
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    parts.unshift(path.basename(cur));
-    cur = parent;
+  while (true) {
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const parent = path.dirname(cur);
+        if (parent === cur) return parts.length ? path.join(cur, ...parts) : cur;
+        parts.unshift(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      let resolved;
+      try {
+        resolved = fs.realpathSync(cur);
+      } catch {
+        throw new Error('Dangling symlink in path: ' + cur);
+      }
+      return parts.length ? path.join(resolved, ...parts) : resolved;
+    }
+    const realBase = fs.realpathSync(cur);
+    return parts.length ? path.join(realBase, ...parts) : realBase;
   }
-  const realBase = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
-  return parts.length ? path.join(realBase, ...parts) : realBase;
 }
 
 export function safeResolveRel(rawRel, vaultRoot = VAULT) {
@@ -62,19 +95,29 @@ export function safeResolveRel(rawRel, vaultRoot = VAULT) {
   }
   const resolvedRoot = path.resolve(vaultRoot);
   const abs = path.resolve(resolvedRoot, norm.replace(/\//g, path.sep));
-  const cmpAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
-  const cmpRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  if (!cmpAbs.startsWith(cmpRoot + path.sep)) {
+  if (!isUnderRoot(abs, resolvedRoot)) {
     throw new Error('Path escapes memory-vault root: ' + rawRel);
   }
-  const realRoot = fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot;
-  const realAbs = realpathNearest(abs);
-  const cmpRealAbs = process.platform === 'win32' ? realAbs.toLowerCase() : realAbs;
-  const cmpRealRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
-  if (!cmpRealAbs.startsWith(cmpRealRoot + path.sep)) {
+  const realRoot = realpathNearest(resolvedRoot);
+  let cur = realRoot;
+  for (const seg of norm.split('/')) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error('Path escapes memory-vault root via symlink: ' + rawRel);
+    }
+  }
+  const realAbs = realpathNearest(path.resolve(realRoot, norm.replace(/\//g, path.sep)));
+  if (!isUnderRoot(realAbs, realRoot)) {
     throw new Error('Path escapes memory-vault root via symlink: ' + rawRel);
   }
-  return { norm, abs };
+  return { norm, abs: realAbs };
 }
 
 export function collectVaultDirs(vaultRoot = VAULT) {
@@ -86,7 +129,7 @@ export function collectVaultDirs(vaultRoot = VAULT) {
     let ents = [];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
-      if (!e.isDirectory()) continue;
+      if (e.isSymbolicLink() || !e.isDirectory()) continue;
       if (e.name === '.git' || e.name === '.cache' || e.name === 'node_modules' || e.name === '.state') continue;
       const abs = path.join(dir, e.name);
       dirs.push(path.relative(root, abs).replace(/\\/g, '/'));
@@ -103,7 +146,8 @@ export function writeFileAtomic(targetPath, content) {
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   const tmp = `${abs}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmp, content, 'utf8');
+    if (typeof content === 'string') fs.writeFileSync(tmp, content, 'utf8');
+    else fs.writeFileSync(tmp, content);
     let lastErr = null;
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -183,10 +227,11 @@ export function walk(dir, acc = []) {
   let ents = [];
   try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
   for (const e of ents) {
-    if (e.name === '.git' || e.name === '.cache' || e.name === 'node_modules') continue;
+    if (e.isSymbolicLink()) continue;
+    if (e.name === '.git' || e.name === '.cache' || e.name === 'node_modules' || e.name === '.state') continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) walk(p, acc);
-    else if (e.name.endsWith('.md')) acc.push(p);
+    else if (e.isFile() && e.name.endsWith('.md')) acc.push(p);
   }
   return acc;
 }
@@ -270,12 +315,14 @@ function stripScalarValue(v) {
   return s.replace(/\s+#.*$/, '').trim();
 }
 
+const FORBIDDEN_FM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function parseCard(text) {
-  const m = String(text || '').match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
+  const m = String(text || '').match(/^\uFEFF?---\r?\n([\s\S]*?\r?\n)?---[ \t]*(?=\r?\n|$)/);
   if (!m) return { fm: null, body: String(text || ''), raw: '' };
-  const o = {};
+  const o = Object.create(null);
   let listKey = null;
-  for (const line of m[1].split(/\r?\n/)) {
+  for (const line of String(m[1] || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const itemMatch = line.match(/^\s*-\s+(.*)$/);
@@ -291,6 +338,10 @@ export function parseCard(text) {
       continue;
     }
     const k = kvMatch[1].trim();
+    if (FORBIDDEN_FM_KEYS.has(k)) {
+      listKey = null;
+      continue;
+    }
     const rawVal = kvMatch[2].trim();
     if (!rawVal || rawVal.startsWith('#')) {
       o[k] = '';
@@ -376,9 +427,14 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
     if (!supersededBy) {
       flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why: 'status=superseded without superseded_by target' });
     } else {
-      const targetAbs = path.join(vaultRoot, supersededBy.replace(/\//g, path.sep));
-      if (!fs.existsSync(targetAbs)) {
-        flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why: 'superseded_by target missing: ' + supersededBy });
+      let targetAbs = '';
+      try {
+        targetAbs = safeResolveRel(supersededBy, vaultRoot).abs;
+      } catch {
+        targetAbs = '';
+      }
+      if (!targetAbs || !fs.existsSync(targetAbs)) {
+        flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why: 'superseded_by target invalid or missing: ' + supersededBy });
       }
     }
   }

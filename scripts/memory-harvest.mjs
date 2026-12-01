@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
-import { VAULT, walk, parseCard, isVaultCard, parseIntParam } from './memory-lib.mjs';
+import { VAULT, walk, parseCard, isVaultCard, parseIntParam, writeFileAtomic } from './memory-lib.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
@@ -70,9 +70,10 @@ function collectFiles(root, testFn, acc = []) {
   let ents = [];
   try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return acc; }
   for (const e of ents) {
+    if (e.isSymbolicLink()) continue;
     const p = path.join(root, e.name);
     if (e.isDirectory()) collectFiles(p, testFn, acc);
-    else if (testFn(e.name, p)) {
+    else if (e.isFile() && testFn(e.name, p)) {
       try { const st = fs.statSync(p); if (st.mtimeMs >= CUT) acc.push({ p, mtime: st.mtime }); } catch {}
     }
   }
@@ -93,7 +94,7 @@ if (CLIENT === 'all' || CLIENT === 'claude') {
     let title = '';
     const corrections = [], praises = [], failTurns = [], cleanTurns = [];
     let curTurn = 0, curFail = 0, curTools = 0;
-    const errTexts = {};
+    const errTexts = Object.create(null);
     const flush = () => {
       if (!curTurn) return;
       if (curFail >= 2) failTurns.push({ turn: curTurn, fails: curFail });
@@ -166,7 +167,7 @@ if (CLIENT === 'all' || CLIENT === 'antigravity') {
 
     const corrections = [], praises = [], failTurns = [], cleanTurns = [];
     let curTurn = 0, curFail = 0, curTools = 0;
-    const errTexts = {};
+    const errTexts = Object.create(null);
     const flush = () => {
       if (!curTurn) return;
       if (curFail >= 2) failTurns.push({ turn: curTurn, fails: curFail });
@@ -264,7 +265,7 @@ if (CLIENT === 'all' || CLIENT === 'codex') {
     let title = codexTitles.get(sid) || '';
     const corrections = [], praises = [], failTurns = [], cleanTurns = [];
     let curTurn = 0, curFail = 0, curTools = 0;
-    const errTexts = {};
+    const errTexts = Object.create(null);
     const flush = () => {
       if (!curTurn) return;
       if (curFail >= 2) failTurns.push({ turn: curTurn, fails: curFail });
@@ -319,7 +320,7 @@ if ((CLIENT === 'all' || CLIENT === 'dsh') && fs.existsSync(DSH_ROOT)) {
     for (const r of recs) if (r.type === 'session/title' && r.data?.title) title = r.data.title;
     const corrections = [], praises = [], failTurns = [], cleanTurns = [];
     let curFail = 0, curTurn = 0, curTools = 0;
-    const errTexts = {};
+    const errTexts = Object.create(null);
     for (const r of recs) {
       if (r.type === 'user/message') {
         if (r.data?.source?.kind && r.data.source.kind !== 'user') continue;
@@ -428,8 +429,7 @@ for (const r of sliced) {
 }
 const text = outLines.join('\n');
 if (OUT) {
-  fs.mkdirSync(path.dirname(OUT), { recursive: true });
-  fs.writeFileSync(OUT, text, 'utf8');
+  writeFileAtomic(OUT, text);
   console.log(`HARVEST_WRITTEN: ${OUT} (${sliced.length} sessions)`);
 } else {
   console.log(text);

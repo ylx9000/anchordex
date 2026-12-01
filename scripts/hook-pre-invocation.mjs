@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { searchVaultCards } from './memory-search.mjs';
-import { normalizeConvId } from './memory-lib.mjs';
+import { normalizeConvId, writeFileAtomic } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, '..');
@@ -44,8 +44,7 @@ async function main() {
     if (prev && prev.hash === hash) return outEmpty();
   } catch {}
   try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(preFile, JSON.stringify({ hash, at: Date.now() }), 'utf8');
+    writeFileAtomic(preFile, JSON.stringify({ hash, at: Date.now() }));
   } catch {}
 
   const res = searchVaultCards({ query: prompt, limit: 3 });

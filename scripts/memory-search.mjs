@@ -13,6 +13,8 @@ import {
   isSystemArtifact,
   isMainModule,
   collectVaultDirs,
+  safeResolveRel,
+  parseIntParam,
   NOISE_RE,
   DAILY_RE,
 } from './memory-lib.mjs';
@@ -67,7 +69,37 @@ const CORE_CJK_VOCAB = new Set([
   '编码', '乱码', '环境变量', '工作区', '权限', '弹窗', '浏览器', '超时', '重构', '配置',
 ]);
 
-function loadTaxonomy() {
+// CJK Unified Ideographs + Extension A + Hiragana/Katakana + Hangul Syllables
+const CJK_CHAR_CLASS = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\u3040-\\u309f\\u30a0-\\u30ff\\uac00-\\ud7af';
+const CJK_ONLY_RE = new RegExp(`^[${CJK_CHAR_CLASS}]+$`);
+const CJK_SEQ_RE = new RegExp(`[${CJK_CHAR_CLASS}]+`, 'g');
+const CJK_3PLUS_RE = new RegExp(`[${CJK_CHAR_CLASS}]{3,}`);
+const CJK_VOCAB_RE = new RegExp(`^[${CJK_CHAR_CLASS}]{2,8}$`);
+export const CJK_TAG_RE = new RegExp(`^[${CJK_CHAR_CLASS}]{2,6}$`);
+const MIXED_PART_RE = new RegExp(`[a-z0-9._:-]+|[${CJK_CHAR_CLASS}]+`, 'g');
+const NW_PHRASE_RE = new RegExp(`[a-z0-9._-]+\\s+[a-z0-9._-]+|[${CJK_CHAR_CLASS}]{3,8}`, 'g');
+
+function loadSynonyms(addStrictGroup, addWeak, genericSet) {
+  try {
+    const raw = fs.readFileSync(SYNONYMS_JSON, 'utf8').replace(/^\uFEFF/, '');
+    const custom = JSON.parse(raw);
+    if (Array.isArray(custom?.strict)) {
+      for (const g of custom.strict) if (Array.isArray(g)) addStrictGroup(g);
+    }
+    if (custom?.weak && typeof custom.weak === 'object') {
+      for (const [k, list] of Object.entries(custom.weak)) if (Array.isArray(list)) addWeak(k, list);
+    }
+    if (Array.isArray(custom?.generic)) {
+      for (const g of custom.generic) genericSet.add(String(g).trim().toLowerCase());
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      process.stderr.write(`[memory-search] Warning: failed to load ${SYNONYMS_JSON}: ${err?.message || err}\n`);
+    }
+  }
+}
+
+export function loadTaxonomy() {
   const strictMap = new Map();
   const addStrictGroup = (group) => {
     const low = group.map((g) => String(g).trim().toLowerCase()).filter(Boolean);
@@ -95,24 +127,22 @@ function loadTaxonomy() {
   const genericSet = new Set(BASE_GENERIC_TERMS);
   const cjkVocab = new Set(CORE_CJK_VOCAB);
 
-  try {
-    const raw = fs.readFileSync(SYNONYMS_JSON, 'utf8').replace(/^\uFEFF/, '');
-    const custom = JSON.parse(raw);
-    if (Array.isArray(custom?.strict)) {
-      for (const g of custom.strict) if (Array.isArray(g)) addStrictGroup(g);
-    }
-    if (custom?.weak && typeof custom.weak === 'object') {
-      for (const [k, list] of Object.entries(custom.weak)) if (Array.isArray(list)) addWeak(k, list);
-    }
-    if (Array.isArray(custom?.generic)) {
-      for (const g of custom.generic) genericSet.add(String(g).trim().toLowerCase());
-    }
-  } catch {}
+  loadSynonyms(addStrictGroup, addWeak, genericSet);
 
   for (const k of strictMap.keys()) {
-    if (/^[\u4e00-\u9fff]{2,8}$/.test(k) && !QUERY_STOP.has(k)) cjkVocab.add(k);
+    if (CJK_VOCAB_RE.test(k) && !QUERY_STOP.has(k)) cjkVocab.add(k);
   }
   return { strictMap, weakMap, genericSet, cjkVocab };
+}
+
+export function buildTagVocab(tagFreq, activeCount) {
+  const tagVocab = new Set();
+  for (const [tl, cnt] of Object.entries(tagFreq || {})) {
+    if (!CJK_TAG_RE.test(tl) || QUERY_STOP.has(tl)) continue;
+    const minCnt = tl.length >= 3 ? 1 : 2;
+    if (cnt >= minCnt && cnt <= Math.max(8, Math.floor(activeCount * 0.25))) tagVocab.add(tl);
+  }
+  return tagVocab;
 }
 
 function extractCjkTerms(seg, vocab) {
@@ -163,12 +193,12 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
   const pushWord = (w) => {
     if (!w || QUERY_STOP.has(w)) return;
     if (/^\d+$/.test(w) && w.length < 2) return;
-    if ((w.length >= 2 || /^[a-z]$/i.test(w)) && !words.includes(w)) words.push(w);
+    if (w.length >= 2 && !words.includes(w)) words.push(w);
   };
 
   const handleSegment = (seg) => {
     if (!seg || QUERY_STOP.has(seg)) return;
-    if (/^[\u4e00-\u9fff]+$/.test(seg) && seg.length >= 4) {
+    if (CJK_ONLY_RE.test(seg) && seg.length >= 4) {
       const { found, leftovers } = extractCjkTerms(seg, vocab);
       if (found.length > 0) {
         for (const e of found) pushWord(e);
@@ -179,11 +209,11 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
       }
     }
     pushWord(seg);
-    if (/[\u4e00-\u9fff]{3,}/.test(seg) && !bigramSources.includes(seg)) bigramSources.push(seg);
+    if (CJK_3PLUS_RE.test(seg) && !bigramSources.includes(seg)) bigramSources.push(seg);
   };
 
   for (const part of rawParts) {
-    const mixed = part.match(/[a-z0-9._:-]+|[\u4e00-\u9fff]+/g);
+    const mixed = part.match(MIXED_PART_RE);
     if (mixed && mixed.length > 1) {
       for (const seg of mixed) handleSegment(seg);
     } else {
@@ -193,7 +223,7 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
 
   const bigrams = [];
   for (const src of bigramSources) {
-    const cjk = src.match(/[\u4e00-\u9fff]+/g) || [];
+    const cjk = src.match(CJK_SEQ_RE) || [];
     for (const seg of cjk) {
       for (let i = 0; i <= seg.length - 2; i++) {
         const bg = seg.slice(i, i + 2);
@@ -228,41 +258,57 @@ function tryLoadCache() {
   try {
     const raw = fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, '');
     const cache = JSON.parse(raw);
-    if (!cache || cache.schemaVersion !== 1 || !Array.isArray(cache.cards) || !cache.tagFreq) return null;
+    if (!cache || cache.schemaVersion !== 1 || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
     if (path.resolve(cache.vault || '') !== path.resolve(VAULT)) return null;
 
     const idxSt = fs.statSync(INDEX_PATH);
     if (Math.abs(idxSt.mtimeMs - Number(cache.indexMtimeMs || 0)) > 5 || idxSt.size !== Number(cache.indexSize || 0)) {
       return null;
     }
+    let synMtimeMs = 0;
+    try { synMtimeMs = fs.statSync(SYNONYMS_JSON).mtimeMs; } catch {}
+    if (Math.abs(synMtimeMs - Number(cache.synonymsMtimeMs || 0)) > 5) {
+      return null;
+    }
     const cachedDirs = Object.entries(cache.dirMtimes || {});
     const liveDirs = collectVaultDirs(VAULT);
     if (cachedDirs.length !== liveDirs.length) return null;
     for (const [d, cachedMtime] of cachedDirs) {
-      const dp = d === '.' ? VAULT : path.join(VAULT, d.replace(/\//g, path.sep));
+      let dp;
+      if (d === '.') {
+        dp = VAULT;
+      } else {
+        try { dp = safeResolveRel(d, VAULT).abs; } catch { return null; }
+      }
       let dSt;
       try { dSt = fs.statSync(dp); } catch { return null; }
       if (Math.abs(dSt.mtimeMs - Number(cachedMtime || 0)) > 5) return null;
     }
     for (const c of cache.cards) {
       if (!c || !c.rel) return null;
-      const fp = path.join(VAULT, String(c.rel).replace(/\//g, path.sep));
+      let fp;
+      try { fp = safeResolveRel(c.rel, VAULT).abs; } catch { return null; }
       let st;
       try { st = fs.statSync(fp); } catch { return null; }
       if (Math.abs(st.mtimeMs - Number(c.mtimeMs || 0)) > 5 || st.size !== Number(c.size || 0)) {
         return null;
       }
     }
-    return { cards: cache.cards, tagFreq: cache.tagFreq, fromCache: true };
+    const safeTagFreq = Object.create(null);
+    for (const [k, v] of Object.entries(cache.tagFreq)) {
+      if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') safeTagFreq[k] = v;
+      else if (k === 'constructor') safeTagFreq[k] = v;
+    }
+    return { cards: cache.cards, tagFreq: safeTagFreq, fromCache: true };
   } catch {
     return null;
   }
 }
 
-function scanVaultOnceForSearch() {
+function scanVaultOnceForSearch(tax) {
   const files = walk(VAULT, []);
   const cards = [];
-  const tagFreq = {};
+  const tagFreq = Object.create(null);
   for (const f of files) {
     const base = path.basename(f);
     const rel = path.relative(VAULT, f).replace(/\\/g, '/');
@@ -277,7 +323,7 @@ function scanVaultOnceForSearch() {
     if (!au.isRetired) {
       for (const t of au.tags) {
         const tl = String(t).trim().toLowerCase();
-        if (/^[\u4e00-\u9fff]{2,6}$/.test(tl) || /^[a-z0-9._-]{2,24}$/.test(tl)) {
+        if (tl !== '__proto__' && (CJK_TAG_RE.test(tl) || /^[a-z0-9._-]{2,24}$/.test(tl))) {
           tagFreq[tl] = (tagFreq[tl] || 0) + 1;
         }
       }
@@ -300,6 +346,15 @@ function scanVaultOnceForSearch() {
       bodyLower: parsed.body.replace(/\r\n/g, '\n').toLowerCase(),
     });
   }
+  const activeCount = cards.filter((c) => !c.isRetired).length || 1;
+  const tagVocab = buildTagVocab(tagFreq, activeCount);
+  for (const c of cards) {
+    const nwLow = String(c.notWhen || '').trim().toLowerCase();
+    if (nwLow) {
+      const parsedNw = expandSearchTerms(nwLow, tagVocab, tax);
+      c.notWhenParsed = { words: parsedNw.words, bigrams: parsedNw.bigrams };
+    }
+  }
   return { cards, tagFreq, fromCache: false };
 }
 
@@ -307,18 +362,13 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
   const qStr = String(query || '').trim();
   const kindFilter = String(kind || '').trim().toLowerCase();
   const tagFilter = String(tag || '').trim().toLowerCase();
-  const maxLimit = Math.max(1, Math.min(Number(limit || 8), 30));
+  const maxLimit = Math.max(1, Math.min(parseIntParam(limit, 8, { min: 1 }), 30));
 
   const tax = loadTaxonomy();
-  const { cards, tagFreq, fromCache } = tryLoadCache() || scanVaultOnceForSearch();
+  const { cards, tagFreq, fromCache } = tryLoadCache() || scanVaultOnceForSearch(tax);
   const activeCount = cards.filter((c) => !c.isRetired).length || 1;
 
-  const tagVocab = new Set();
-  for (const [tl, cnt] of Object.entries(tagFreq)) {
-    if (!/^[\u4e00-\u9fff]{2,6}$/.test(tl) || QUERY_STOP.has(tl)) continue;
-    const minCnt = tl.length >= 3 ? 1 : 2;
-    if (cnt >= minCnt && cnt <= Math.max(8, Math.floor(activeCount * 0.25))) tagVocab.add(tl);
-  }
+  const tagVocab = buildTagVocab(tagFreq, activeCount);
 
   const { words, synonyms, weakTerms, bigrams } = expandSearchTerms(qStr, tagVocab, tax);
 
@@ -449,13 +499,15 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     let notWhenSuppressed = false;
     if (nwLow && words.length > 0) {
       const posIdentity = `${titleLow}\n${tagsJoined}\n${awLow}`;
-      const nwParsed = expandSearchTerms(nwLow, tagVocab, tax);
+      const nwParsed = (c.notWhenParsed && Array.isArray(c.notWhenParsed.words) && Array.isArray(c.notWhenParsed.bigrams))
+        ? c.notWhenParsed
+        : expandSearchTerms(nwLow, tagVocab, tax);
       const nwDiffWords = nwParsed.words.filter((w) => !textHasTerm(posIdentity, w));
       const nwDiffWordHits = nwDiffWords.filter((w) => words.includes(w));
       const nwDiffSpecificHits = nwDiffWordHits.filter((w) => !tax.genericSet.has(w));
       const nwDiffBigrams = nwParsed.bigrams.filter((bg) => !posIdentity.includes(bg));
       const nwBigramHits = nwDiffBigrams.filter((bg) => bigrams.includes(bg));
-      const nwPhrases = nwLow.match(/[a-z0-9._-]+\s+[a-z0-9._-]+|[\u4e00-\u9fff]{3,8}/g) || [];
+      const nwPhrases = nwLow.match(NW_PHRASE_RE) || [];
       const qLow = qStr.toLowerCase();
       const nwPhraseHit = nwPhrases.some((ph) => ph.length >= 4 && !QUERY_STOP.has(ph) && !posIdentity.includes(ph) && qLow.includes(ph));
       if (nwDiffSpecificHits.length >= 1 || nwDiffWordHits.length >= 2 || nwBigramHits.length >= 2 || nwPhraseHit) {
@@ -523,7 +575,7 @@ if (isMainModule(import.meta.url)) {
   const asJson = argv.includes('--json');
   const includeRetired = argv.includes('--include-retired');
   const limitIdx = argv.indexOf('--limit');
-  const limit = limitIdx >= 0 && argv[limitIdx + 1] ? Number(argv[limitIdx + 1]) : 8;
+  const limit = limitIdx >= 0 && argv[limitIdx + 1] ? parseIntParam(argv[limitIdx + 1], 8, { min: 1 }) : 8;
   const queryParts = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--json' || argv[i] === '--include-retired') continue;
