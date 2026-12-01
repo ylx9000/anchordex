@@ -570,6 +570,8 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
   };
 }
 
+export { searchVaultCards as searchMemory };
+
 if (isMainModule(import.meta.url)) {
   const argv = process.argv.slice(2);
   const asJson = argv.includes('--json');

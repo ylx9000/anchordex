@@ -1009,6 +1009,166 @@ async function main() {
       assert.ok(qToml.includes(JSON.stringify(qVault)), 'installCodex escapes double quotes in vault path');
     }
 
+    // 25. v1.0.0 GA: MCP 2025-11-25 negotiation, Tool Annotations, RWLock barrier, in-process search parity, Claude hooks & DEL escape
+    assert.equal(tomlString('a\x7fb'), '"a\\u007fb"', 'tomlString escapes U+007F DEL control character');
+
+    // 25a. Protocol negotiation (2025-11-25, fallback 2025-06-18, legacy 2024-11-05)
+    for (const [reqVer, expVer] of [['2025-11-25', '2025-11-25'], ['2099-01-01', '2025-06-18'], ['2024-11-05', '2024-11-05']]) {
+      const protoMcp = new McpClient(mcpSecEnv);
+      try {
+        const initRes = await protoMcp.request('initialize', { protocolVersion: reqVer, clientInfo: { name: 'proto-probe', version: '1.0' } });
+        assert.equal(initRes.protocolVersion, expVer, `initialize(${reqVer}) -> ${expVer}`);
+      } finally {
+        await protoMcp.close();
+      }
+    }
+
+    // 25b. Tool Annotations, RWLock concurrency/barrier, and in-process search parity
+    const rwVault = path.join(TMP_ROOT, 'rw-vault');
+    const rwCache = path.join(TMP_ROOT, 'rw-cache');
+    const rwEnv = { ...process.env, MEMORY_VAULT_DIR: rwVault, MEMORY_VAULT_CACHE_DIR: rwCache, MEMORY_VAULT_BACKUP_DIR: path.join(TMP_ROOT, 'rw-bk') };
+    delete rwEnv.MEMORY_VAULT_CACHE_FILE;
+    const rwMcp = new McpClient(rwEnv);
+    const rwNonJsonLines = [];
+    rwMcp.proc.stdout.on('data', (chunk) => {
+      for (const l of String(chunk).split('\n')) {
+        const t = l.trim();
+        if (!t) continue;
+        try { JSON.parse(t); } catch { rwNonJsonLines.push(t); }
+      }
+    });
+    try {
+      await rwMcp.request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'rw-test', version: '1.0' } });
+      rwMcp.notify('notifications/initialized', {});
+
+      const listRes = await rwMcp.request('tools/list');
+      for (const tool of listRes.tools) {
+        assert.ok(tool.annotations && typeof tool.annotations.title === 'string', `${tool.name} has annotations.title`);
+        assert.equal(typeof tool.annotations.readOnlyHint, 'boolean', `${tool.name} has boolean readOnlyHint`);
+        assert.equal(typeof tool.annotations.destructiveHint, 'boolean', `${tool.name} has boolean destructiveHint`);
+        assert.equal(typeof tool.annotations.idempotentHint, 'boolean', `${tool.name} has boolean idempotentHint`);
+        assert.equal(tool.annotations.openWorldHint, false, `${tool.name} has openWorldHint: false`);
+      }
+      const toolByName = Object.fromEntries(listRes.tools.map((t) => [t.name, t.annotations]));
+      assert.equal(toolByName.memory_search.readOnlyHint, true);
+      assert.equal(toolByName.memory_read.readOnlyHint, true);
+      assert.equal(toolByName.memory_verify.readOnlyHint, true);
+      assert.equal(toolByName.memory_harvest.readOnlyHint, true);
+      assert.equal(toolByName.memory_index.readOnlyHint, false);
+      assert.equal(toolByName.memory_write.readOnlyHint, false);
+      assert.equal(toolByName.memory_correct.readOnlyHint, false);
+
+      // Cold-start index init first, then test RWLock barrier: pipelined write followed immediately by reads
+      await rwMcp.callTool('memory_index', { action: 'read' });
+      const writePromise = rwMcp.callTool('memory_write', {
+        rel: '07-Tools/rwlock-probe.md',
+        kind: 'tool',
+        title: 'RWLock Barrier Probe RwLockToken_4821',
+        tags: ['rwlock', 'concurrency', '中文测试'],
+        applies_when: 'Testing RWLock write barrier and in-process search parity',
+        not_when: 'Browser frontend CSS animation',
+        body: 'Verified in-process search and RWLock barrier (tested locally).',
+      });
+      const readSearchPromise = rwMcp.callTool('memory_search', { query: 'RwLockToken_4821 中文测试', limit: 5 });
+      const readCardPromise = rwMcp.callTool('memory_read', { rel: '07-Tools/rwlock-probe.md' });
+      const [wrOut, srOut, rdOut] = await Promise.all([writePromise, readSearchPromise, readCardPromise]);
+      assert.equal(wrOut.ok, true);
+      assert.equal(srOut.results[0]?.rel, '07-Tools/rwlock-probe.md', 'Read search waits for write barrier and sees committed card');
+      assert.ok(rdOut.content.includes('RwLockToken_4821'), 'Read card waits for write barrier and sees committed content');
+
+      // Concurrent reads execute cleanly + in-process MCP search matches CLI search output
+      const [c1, c2, nwMcp] = await Promise.all([
+        rwMcp.callTool('memory_search', { query: 'RwLockToken_4821', limit: 5 }),
+        rwMcp.callTool('memory_index', { action: 'read' }),
+        rwMcp.callTool('memory_search', { query: 'Browser frontend CSS animation RwLockToken_4821', limit: 5 }),
+      ]);
+      assert.equal(c1.results[0].rel, '07-Tools/rwlock-probe.md');
+      assert.ok(c2.content.includes('Memory Vault Index'));
+      assert.equal(nwMcp.results[0].notWhenSuppressed, true, 'In-process MCP search preserves not_when suppression');
+
+      const cliParity = JSON.parse(execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'memory-search.mjs'), 'RwLockToken_4821 中文测试', '--json'], {
+        cwd: REPO_ROOT, env: rwEnv, encoding: 'utf8', windowsHide: true,
+      }));
+      assert.equal(srOut.results[0].rel, cliParity.results[0].rel);
+      assert.equal(srOut.results[0].score, cliParity.results[0].score, 'In-process MCP search score matches CLI search exactly');
+      assert.equal(rwNonJsonLines.length, 0, 'MCP stdout emits only valid JSON-RPC lines');
+    } finally {
+      await rwMcp.close();
+    }
+
+    // 25c. Cross-client Claude Code Hook payload compatibility & ~/.claude/settings.json idempotent install/uninstall
+    const claudeHookConv = 'claude-sess-probe-1';
+    const claudeStart = runHook('scripts/hook-session-start.mjs', { session_id: claudeHookConv, hook_event_name: 'SessionStart' });
+    assert.equal(claudeStart.hookSpecificOutput?.hookEventName, 'SessionStart');
+    assert.ok(claudeStart.hookSpecificOutput?.additionalContext?.includes('Memory Vault'), 'SessionStart emits Claude hookSpecificOutput');
+
+    const claudePre = runHook('scripts/hook-pre-invocation.mjs', {
+      session_id: claudeHookConv,
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'PowerShell 5.1 .ps1 BOM encoding mojibake',
+    });
+    assert.equal(claudePre.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
+    assert.ok(claudePre.hookSpecificOutput?.additionalContext?.includes('example-bom-encoding-trap'), 'UserPromptSubmit recalls card for Claude prompt payload');
+
+    const claudeBadRel = '08-Mistakes/_claude-hook-bad.md';
+    const claudeBadAbs = path.join(VAULT, claudeBadRel.replace(/\//g, path.sep));
+    fs.writeFileSync(claudeBadAbs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(`---\nkind: mistake\ntitle: Claude Hook Bad\ntags: [t]\nstatus: approved\ncreated: ${today}\nupdated: ${today}\n---\n\nMissing applies_when.\n`, 'utf8')]));
+    assert.deepEqual(runHook('scripts/hook-post-tool.mjs', {
+      session_id: claudeHookConv,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Write',
+      tool_input: { file_path: claudeBadAbs },
+    }), {});
+    assert.ok(fs.readFileSync(claudeBadAbs)[0] !== 0xEF, 'PostToolUse strips BOM for Claude tool_input.file_path');
+
+    const claudeStopBlock = runHook('scripts/hook-stop.mjs', { session_id: claudeHookConv, hook_event_name: 'Stop', stop_hook_active: false });
+    assert.equal(claudeStopBlock.decision, 'block', 'Stop hook returns decision="block" for Claude payload');
+    assert.deepEqual(runHook('scripts/hook-stop.mjs', { session_id: claudeHookConv, hook_event_name: 'Stop', stop_hook_active: true }), {}, 'Stop hook respects stop_hook_active guard');
+    fs.writeFileSync(claudeBadAbs, `---\nkind: mistake\ntitle: Claude Hook Fixed\ntags: [t]\nstatus: approved\ncreated: ${today}\nupdated: ${today}\napplies_when: Testing Claude Stop pass\n---\n\nFixed.\n`, 'utf8');
+    assert.deepEqual(runHook('scripts/hook-stop.mjs', { session_id: claudeHookConv, hook_event_name: 'Stop', stop_hook_active: false }), {});
+    fs.unlinkSync(claudeBadAbs);
+    runScript('scripts/memory-index.mjs', ['--write']);
+
+    // Verify install.mjs --target claude preserves existing user hooks, stays idempotent, and cleanly removes only AnchorDex hooks
+    const claudeHooksHome = path.join(TMP_ROOT, 'claude-hooks-home');
+    const claudeCfgDir = path.join(claudeHooksHome, '.claude');
+    fs.mkdirSync(claudeCfgDir, { recursive: true });
+    const claudeSettingsPath = path.join(claudeCfgDir, 'settings.json');
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify({
+      permissions: { allow: ['Read'] },
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-pre' }] }],
+        PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-post' }] }],
+      },
+    }, null, 2) + '\n', 'utf8');
+    const claudeHooksEnv = { ...process.env, HOME: claudeHooksHome, USERPROFILE: claudeHooksHome, MEMORY_VAULT_CACHE_DIR: path.join(TMP_ROOT, 'claude-hooks-cache') };
+    delete claudeHooksEnv.MEMORY_VAULT_DIR;
+    delete claudeHooksEnv.MEMORY_VAULT_CACHE_FILE;
+    delete claudeHooksEnv.CLAUDE_CONFIG_DIR;
+
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'install.mjs'), '--target', 'claude', '--vault', path.join(TMP_ROOT, 'claude-hooks-vault')], {
+      cwd: REPO_ROOT, env: claudeHooksEnv, stdio: 'ignore', windowsHide: true,
+    });
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'install.mjs'), '--target', 'claude', '--vault', path.join(TMP_ROOT, 'claude-hooks-vault')], {
+      cwd: REPO_ROOT, env: claudeHooksEnv, stdio: 'ignore', windowsHide: true,
+    });
+    const settingsAfterInst = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+    assert.deepEqual(settingsAfterInst.permissions, { allow: ['Read'] });
+    assert.equal(settingsAfterInst.hooks.PreToolUse.length, 1, 'User PreToolUse hook preserved');
+    assert.equal(settingsAfterInst.hooks.PostToolUse.length, 2, 'Idempotent install adds 1 AnchorDex PostToolUse alongside user hook');
+    assert.ok(settingsAfterInst.hooks.PostToolUse.some((g) => g.matcher.includes('Write|Edit|MultiEdit')), 'Claude PostToolUse matcher includes Write|Edit|MultiEdit');
+    assert.equal(settingsAfterInst.hooks.UserPromptSubmit.length, 1, 'Claude UserPromptSubmit registered once');
+
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'install.mjs'), '--uninstall', '--target', 'claude'], {
+      cwd: REPO_ROOT, env: claudeHooksEnv, stdio: 'ignore', windowsHide: true,
+    });
+    const settingsAfterUninst = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+    assert.equal(settingsAfterUninst.hooks.PreToolUse.length, 1, 'User PreToolUse preserved after uninstall');
+    assert.equal(settingsAfterUninst.hooks.PostToolUse.length, 1, 'User PostToolUse preserved after uninstall');
+    assert.equal(settingsAfterUninst.hooks.SessionStart, undefined, 'AnchorDex SessionStart removed');
+    assert.equal(settingsAfterUninst.hooks.UserPromptSubmit, undefined, 'AnchorDex UserPromptSubmit removed');
+    assert.equal(settingsAfterUninst.hooks.Stop, undefined, 'AnchorDex Stop removed');
+
     console.log('ALL TEST SUITE CHECKS PASSED ✓');
   } finally {
     // Clean up plugin .state files written during test if any, plus TMP_ROOT

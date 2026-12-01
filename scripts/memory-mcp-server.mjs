@@ -17,11 +17,13 @@ import {
   localDay,
   parseIntParam,
 } from './memory-lib.mjs';
-import { searchVaultCards } from './memory-search.mjs';
+import { searchMemory } from './memory-search.mjs';
 
 const execFile = promisify(execFileCb);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-let PKG_VERSION = '1.0.0-beta.2';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+let PKG_VERSION = '1.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'package.json'), 'utf8'));
   if (pkg?.version) PKG_VERSION = String(pkg.version);
@@ -90,12 +92,54 @@ function summarizeAudit() {
   return { scanned: cards.length, active, archived, retired, daily, filesScanned: scanned, applies_when: appliesWhenActive, verified_at: verifiedAtActive, tiers, codes };
 }
 
-const WRITE_TOOLS = new Set(['memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
-let writeQueue = Promise.resolve();
-function enqueueWrite(fn) {
-  const p = writeQueue.then(fn, fn);
-  writeQueue = p.catch(() => {});
-  return p;
+let activeReaders = 0;
+let writerActive = false;
+const readWaiters = [];
+const writeWaiters = [];
+
+function drainLocks() {
+  if (writerActive) return;
+  if (writeWaiters.length > 0) {
+    if (activeReaders === 0) {
+      writerActive = true;
+      const nextWrite = writeWaiters.shift();
+      nextWrite();
+    }
+    return;
+  }
+  while (readWaiters.length > 0) {
+    activeReaders++;
+    const nextRead = readWaiters.shift();
+    nextRead();
+  }
+}
+
+async function withReadLock(fn) {
+  if (writerActive || writeWaiters.length > 0) {
+    await new Promise((resolve) => readWaiters.push(resolve));
+  } else {
+    activeReaders++;
+  }
+  try {
+    return await fn();
+  } finally {
+    activeReaders--;
+    drainLocks();
+  }
+}
+
+async function withWriteLock(fn) {
+  if (writerActive || activeReaders > 0 || writeWaiters.length > 0) {
+    await new Promise((resolve) => writeWaiters.push(resolve));
+  } else {
+    writerActive = true;
+  }
+  try {
+    return await fn();
+  } finally {
+    writerActive = false;
+    drainLocks();
+  }
 }
 
 async function handleIndex(args) {
@@ -108,13 +152,9 @@ async function handleIndex(args) {
     rebuildOut = { exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
     if (res.exitCode !== 0) throw new Error('memory-index --write failed: ' + rebuildOut.output);
   } else if (!fs.existsSync(indexPath)) {
-    rebuildOut = await enqueueWrite(async () => {
-      if (fs.existsSync(indexPath)) return null;
-      const res = await runTool('memory-index.mjs', ['--init', '--write']);
-      const out = { autoInitialized: true, exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
-      if (res.exitCode !== 0) throw new Error('memory-index --init --write failed: ' + out.output);
-      return out;
-    });
+    const res = await runTool('memory-index.mjs', ['--init', '--write']);
+    rebuildOut = { autoInitialized: true, exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
+    if (res.exitCode !== 0) throw new Error('memory-index --init --write failed: ' + rebuildOut.output);
   }
   const content = fs.existsSync(indexPath) ? stripBom(fs.readFileSync(indexPath, 'utf8')) : '';
   const truncated = content.length > maxChars;
@@ -131,7 +171,7 @@ async function handleIndex(args) {
 }
 
 async function handleSearch(args) {
-  return searchVaultCards({
+  return searchMemory({
     query: args?.query,
     kind: args?.kind,
     tag: args?.tag,
@@ -372,6 +412,7 @@ const TOOLS = [
   {
     name: 'memory_index',
     description: 'Read 00-System/INDEX.md or rebuild INDEX.md, INDEX-full.md, and search cache.',
+    annotations: { title: 'Read or Rebuild Vault Index', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -384,6 +425,7 @@ const TOOLS = [
   {
     name: 'memory_search',
     description: 'Search active memory cards with strict/weak synonyms, IDF weighting, and applies_when scoping.',
+    annotations: { title: 'Search Memory Vault', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -399,6 +441,7 @@ const TOOLS = [
   {
     name: 'memory_read',
     description: 'Read full Markdown content and parsed credibility metadata of a vault card.',
+    annotations: { title: 'Read Memory Card', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: { rel: { type: 'string' } },
@@ -408,6 +451,7 @@ const TOOLS = [
   {
     name: 'memory_write',
     description: 'Create or overwrite a memory card (UTF-8 no BOM, enforces applies_when, verifies anchors, rebuilds index on pass).',
+    annotations: { title: 'Write Memory Card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -431,6 +475,7 @@ const TOOLS = [
   {
     name: 'memory_correct',
     description: 'Prepend an immutable dated correction block or mark a card superseded (never deletes original text).',
+    annotations: { title: 'Correct Memory Card (Immutable)', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -449,6 +494,7 @@ const TOOLS = [
   {
     name: 'memory_verify',
     description: 'Verify file paths, line numbers, card counts, and superseded_by links across one or all cards.',
+    annotations: { title: 'Verify Memory Anchors', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -462,6 +508,7 @@ const TOOLS = [
   {
     name: 'memory_harvest',
     description: 'Scan recent Claude Code, Codex, Antigravity, and DSH sessions for missed card candidates.',
+    annotations: { title: 'Harvest Session Candidates', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -485,7 +532,7 @@ async function dispatch(req) {
   try {
     if (method === 'initialize') {
       const requested = params?.protocolVersion;
-      const protocolVersion = ['2024-11-05', '2025-03-26', '2025-06-18'].includes(requested) ? requested : '2024-11-05';
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
       return sendResult(id, {
         protocolVersion,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
@@ -556,12 +603,26 @@ let stdinEnded = false;
 function maybeExit() {
   if (stdinEnded && inFlight.size === 0) process.exit(0);
 }
-function isWriteRequest(msg) {
-  if (msg?.method !== 'tools/call') return false;
-  const name = String(msg?.params?.name || '');
-  if (WRITE_TOOLS.has(name)) return true;
-  if (name === 'memory_index' && msg?.params?.arguments?.action === 'rebuild') return true;
-  return false;
+const WRITE_TOOLS = new Set(['memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
+const READ_TOOLS = new Set(['memory_search', 'memory_read']);
+
+function scheduleDispatch(msg) {
+  const method = msg?.method;
+  if (method === 'resources/read') return withReadLock(() => dispatch(msg));
+  if (method === 'tools/call') {
+    const name = String(msg?.params?.name || '');
+    if (WRITE_TOOLS.has(name)) return withWriteLock(() => dispatch(msg));
+    if (name === 'memory_index') {
+      const action = msg?.params?.arguments?.action === 'rebuild' ? 'rebuild' : 'read';
+      const indexPath = path.join(VAULT, '00-System', 'INDEX.md');
+      if (action === 'rebuild' || !fs.existsSync(indexPath)) {
+        return withWriteLock(() => dispatch(msg));
+      }
+      return withReadLock(() => dispatch(msg));
+    }
+    if (READ_TOOLS.has(name)) return withReadLock(() => dispatch(msg));
+  }
+  return dispatch(msg);
 }
 process.stdin.setEncoding('utf8');
 process.stdin.on('error', (err) => {
@@ -582,7 +643,7 @@ const handleLine = (line) => {
     sendError(null, -32600, 'Invalid Request');
     return;
   }
-  const task = isWriteRequest(msg) ? enqueueWrite(() => dispatch(msg)) : dispatch(msg);
+  const task = scheduleDispatch(msg);
   inFlight.add(task);
   task.finally(() => {
     inFlight.delete(task);

@@ -62,13 +62,16 @@ Shared Store ─▶ ~/.memory-vault/ (atomic rename via writeFileAtomic + per-va
 
 ### Supported Frameworks
 
-| Client | Install Path (`install.mjs`) | MCP Registration | Vault Alignment |
-| --- | --- | --- | --- |
-| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | `mcp_config.json` + 4 Hooks | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Claude Code** | `~/.claude/skills/memory-vault` | `~/.claude.json` (`mcpServers.memory_vault`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Codex CLI** | `~/.codex/skills/memory-vault` | `~/.codex/config.toml` (`[mcp_servers.memory_vault]`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Cursor** | `~/.cursor/skills/memory-vault` | `~/.cursor/mcp.json` (`mcpServers.memory_vault`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **DSH** | `~/.dsh/skills/memory-vault` | Native Skill / CLI tools | `plugin-config.json` |
+| Client | Install Path (`install.mjs`) | Supported Layers | MCP & Hooks Registration | Vault Alignment |
+| --- | --- | --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + plugin `hooks.json` (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json` (`mcpServers.memory_vault`) + `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml` (`[mcp_servers.memory_vault]`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json` (`mcpServers.memory_vault`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | Native Skill / CLI tools | `plugin-config.json` |
+
+> [!NOTE]
+> Antigravity discovers plugin-scoped `hooks.json` directly under `~/.gemini/config/plugins/memory-vault/hooks.json`. Codex CLI, Cursor, and DSH do not auto-register lifecycle hooks via `install.mjs`; pass `--no-hooks` to skip modifying `~/.claude/settings.json` or plugin `hooks.json`.
 
 All card writes, index rebuilds, corrections, and installer config updates use `writeFileAtomic()` (same-directory temporary file + `renameSync` with transient lock retry) for safe concurrent access across clients.
 

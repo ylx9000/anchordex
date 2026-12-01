@@ -67,15 +67,20 @@ async function main() {
   let input = {};
   try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
 
+  const isClaude = process.argv.includes('--claude') ||
+    (!input.conversationId && !input.hookEventName && input.continuationActive === undefined &&
+      Boolean(input.session_id || input.hook_event_name || input.stop_hook_active !== undefined));
+
   if (
     input.continuationActive === true ||
+    input.stop_hook_active === true ||
     (input.terminationReason && input.terminationReason !== 'NO_TOOL_CALL') ||
-    /[\\/]subagents[\\/]/i.test(String(input.transcriptPath || ''))
+    /[\\/]subagents[\\/]/i.test(String(input.transcriptPath || input.transcript_path || ''))
   ) {
     return allowStop();
   }
 
-  const convId = normalizeConvId(input.conversationId);
+  const convId = normalizeConvId(input.conversationId || input.session_id);
 
   const stateFile = path.join(STATE_DIR, `${convId}.json`);
   let postToolTouched = [];
@@ -200,7 +205,7 @@ async function main() {
       } catch {}
     }
     process.stdout.write(JSON.stringify({
-      decision: 'continue',
+      decision: isClaude ? 'block' : 'continue',
       reason: 'Vault cards modified in this turn have validation issues: ' + issues.join('; ') + '. Fix with memory_verify / memory_write.',
     }));
     return;

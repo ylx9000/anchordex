@@ -53,12 +53,14 @@ function main() {
   try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
 
   pruneStaleState();
-  const convId = normalizeConvId(input.conversationId);
+  const isClaude = process.argv.includes('--claude') ||
+    (!input.conversationId && !input.hookEventName && Boolean(input.session_id || input.hook_event_name));
+  const convId = normalizeConvId(input.conversationId || input.session_id);
   captureDirtyBaseline(convId);
 
   let summary = `vault=${VAULT}`;
   try {
-    const head = fs.readFileSync(INDEX_PATH, 'utf8').slice(0, 800).replace(/\*\*/g, '');
+    const head = fs.readFileSync(INDEX_PATH, 'utf8').replace(/^\uFEFF/, '').slice(0, 800).replace(/\*\*/g, '');
     const m = head.match(/Cards:\s*\d+\s*\([^)\r\n]+\)/);
     if (m) summary = m[0].trim();
   } catch {}
@@ -69,7 +71,10 @@ function main() {
     'Write with memory_write (applies_when required; omit verified_at unless verified; mark deduced claims clearly); use memory_correct for outdated cards; never hand-edit INDEX.md routes.',
   ].join('\n');
 
-  process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: msg } }] }));
+  const out = isClaude
+    ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: msg } }
+    : { injectSteps: [{ systemMessage: { systemMessage: msg } }] };
+  process.stdout.write(JSON.stringify(out));
 }
 
 main();
