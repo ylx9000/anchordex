@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { VAULT, normalizeConvId } from './memory-lib.mjs';
+import { VAULT, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, '..');
@@ -31,18 +31,18 @@ function captureDirtyBaseline(convId) {
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const files = {};
+    const files = Object.create(null);
     for (const line of out.split(/\r?\n/)) {
       if (!line || line.length < 4) continue;
       let rel = line.slice(3).trim();
       if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
       rel = rel.replace(/^"|"$/g, '').replace(/\\/g, '/');
       if (!rel.endsWith('.md')) continue;
-      const abs = path.join(VAULT, rel.replace(/\//g, path.sep));
+      let abs;
+      try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
       try { files[rel] = fs.statSync(abs).mtimeMs; } catch { files[rel] = 0; }
     }
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(path.join(STATE_DIR, `base-${convId}.json`), JSON.stringify({ startedAt: Date.now(), files }), 'utf8');
+    writeFileAtomic(path.join(STATE_DIR, `base-${convId}.json`), JSON.stringify({ startedAt: Date.now(), files }));
   } catch {}
 }
 

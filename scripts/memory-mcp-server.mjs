@@ -15,12 +15,13 @@ import {
   writeFileAtomic,
   safeResolveRel,
   localDay,
+  parseIntParam,
 } from './memory-lib.mjs';
 import { searchVaultCards } from './memory-search.mjs';
 
 const execFile = promisify(execFileCb);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-let PKG_VERSION = '1.0.0-beta';
+let PKG_VERSION = '1.0.0-beta.2';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'package.json'), 'utf8'));
   if (pkg?.version) PKG_VERSION = String(pkg.version);
@@ -89,9 +90,17 @@ function summarizeAudit() {
   return { scanned: cards.length, active, archived, retired, daily, filesScanned: scanned, applies_when: appliesWhenActive, verified_at: verifiedAtActive, tiers, codes };
 }
 
+const WRITE_TOOLS = new Set(['memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
+let writeQueue = Promise.resolve();
+function enqueueWrite(fn) {
+  const p = writeQueue.then(fn, fn);
+  writeQueue = p.catch(() => {});
+  return p;
+}
+
 async function handleIndex(args) {
   const action = args?.action === 'rebuild' ? 'rebuild' : 'read';
-  const maxChars = Math.max(1000, Math.min(Number(args?.max_chars || 16000), 50000));
+  const maxChars = Math.max(1000, Math.min(parseIntParam(args?.max_chars, 16000, { min: 1 }), 50000));
   const indexPath = path.join(VAULT, '00-System', 'INDEX.md');
   let rebuildOut = null;
   if (action === 'rebuild') {
@@ -99,9 +108,13 @@ async function handleIndex(args) {
     rebuildOut = { exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
     if (res.exitCode !== 0) throw new Error('memory-index --write failed: ' + rebuildOut.output);
   } else if (!fs.existsSync(indexPath)) {
-    const res = await runTool('memory-index.mjs', ['--init', '--write']);
-    rebuildOut = { autoInitialized: true, exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
-    if (res.exitCode !== 0) throw new Error('memory-index --init --write failed: ' + rebuildOut.output);
+    rebuildOut = await enqueueWrite(async () => {
+      if (fs.existsSync(indexPath)) return null;
+      const res = await runTool('memory-index.mjs', ['--init', '--write']);
+      const out = { autoInitialized: true, exitCode: res.exitCode, output: (res.stdout + '\n' + res.stderr).trim() };
+      if (res.exitCode !== 0) throw new Error('memory-index --init --write failed: ' + out.output);
+      return out;
+    });
   }
   const content = fs.existsSync(indexPath) ? stripBom(fs.readFileSync(indexPath, 'utf8')) : '';
   const truncated = content.length > maxChars;
@@ -199,7 +212,8 @@ async function handleWrite(args) {
   if (existed) {
     const oldText = fs.readFileSync(abs, 'utf8');
     const oldFm = parseCard(oldText).fm;
-    if (oldFm?.created) created = String(oldFm.created).slice(0, 10);
+    const rawCreated = oldFm?.created ? String(oldFm.created).trim().slice(0, 10) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawCreated)) created = rawCreated;
     const bDir = path.join(BACKUP_ROOT, 'mcp-write-' + created + '-' + Date.now());
     fs.mkdirSync(bDir, { recursive: true });
     backupPath = path.join(bDir, path.basename(abs));
@@ -336,13 +350,23 @@ async function handleVerify(args) {
 }
 
 async function handleHarvest(args) {
-  const days = Math.max(1, Math.min(Number(args?.days || 1), 30));
-  const limit = Math.max(1, Math.min(Number(args?.limit || 15), 50));
+  const days = Math.max(1, Math.min(parseIntParam(args?.days, 1, { min: 1 }), 30));
+  const limit = Math.max(1, Math.min(parseIntParam(args?.limit, 15, { min: 1 }), 50));
   const client = ['all', 'claude', 'codex', 'antigravity', 'dsh'].includes(args?.client) ? args.client : 'all';
   const res = await runTool('memory-harvest.mjs', ['--days', String(days), '--client', client, '--limit', String(limit), '--json']);
   if (res.exitCode !== 0) throw new Error('memory-harvest failed: ' + (res.stderr || res.stdout).trim());
   return tryJson(res.stdout) || { raw: res.stdout.trim() };
 }
+
+const TOOL_HANDLERS = Object.assign(Object.create(null), {
+  memory_index: handleIndex,
+  memory_search: handleSearch,
+  memory_read: handleRead,
+  memory_write: handleWrite,
+  memory_correct: handleCorrect,
+  memory_verify: handleVerify,
+  memory_harvest: handleHarvest,
+});
 
 const TOOLS = [
   {
@@ -450,8 +474,14 @@ const TOOLS = [
 ];
 
 async function dispatch(req) {
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    return sendError(null, -32600, 'Invalid Request');
+  }
   const { id, method, params } = req;
   if (id === undefined || id === null) return;
+  if (typeof method !== 'string' || !method) {
+    return sendError(id, -32600, 'Invalid Request: missing method');
+  }
   try {
     if (method === 'initialize') {
       const requested = params?.protocolVersion;
@@ -485,24 +515,20 @@ async function dispatch(req) {
           return sendError(id, -32602, 'Invalid resource URI encoding: ' + uri);
         }
       } else return sendError(id, -32602, 'Unknown resource URI: ' + uri);
-      const { abs } = safeResolveRel(rel);
+      let abs;
+      try {
+        ({ abs } = safeResolveRel(rel));
+      } catch (e) {
+        return sendError(id, -32602, e?.message || 'Invalid resource path');
+      }
       if (!fs.existsSync(abs)) return sendError(id, -32002, 'Resource not found: ' + uri);
       return sendResult(id, { contents: [{ uri, mimeType: 'text/markdown', text: stripBom(fs.readFileSync(abs, 'utf8')) }] });
     }
     if (method === 'tools/call') {
       const name = String(params?.name || '');
       const args = params?.arguments || {};
-      const handlers = {
-        memory_index: handleIndex,
-        memory_search: handleSearch,
-        memory_read: handleRead,
-        memory_write: handleWrite,
-        memory_correct: handleCorrect,
-        memory_verify: handleVerify,
-        memory_harvest: handleHarvest,
-      };
-      const fn = handlers[name];
-      if (!fn) return sendError(id, -32601, 'Unknown tool: ' + name);
+      if (!Object.hasOwn(TOOL_HANDLERS, name)) return sendError(id, -32601, 'Unknown tool: ' + name);
+      const fn = TOOL_HANDLERS[name];
       try {
         const res = await fn(args);
         return sendResult(id, {
@@ -522,32 +548,75 @@ async function dispatch(req) {
   }
 }
 
+const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 let buf = '';
-let queue = Promise.resolve();
+let discardingOversized = false;
+const inFlight = new Set();
+let stdinEnded = false;
+function maybeExit() {
+  if (stdinEnded && inFlight.size === 0) process.exit(0);
+}
+function isWriteRequest(msg) {
+  if (msg?.method !== 'tools/call') return false;
+  const name = String(msg?.params?.name || '');
+  if (WRITE_TOOLS.has(name)) return true;
+  if (name === 'memory_index' && msg?.params?.arguments?.action === 'rebuild') return true;
+  return false;
+}
 process.stdin.setEncoding('utf8');
+process.stdin.on('error', (err) => {
+  process.stderr.write(`[memory-mcp-server] stdin error: ${err?.message || err}\n`);
+});
+const handleLine = (line) => {
+  if (!line) return;
+  if (Buffer.byteLength(line, 'utf8') > MAX_STDIN_BYTES) {
+    sendError(null, -32600, 'Invalid Request: message exceeds 16 MiB limit');
+    return;
+  }
+  let msg;
+  try { msg = JSON.parse(line); } catch {
+    sendError(null, -32700, 'Parse error');
+    return;
+  }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendError(null, -32600, 'Invalid Request');
+    return;
+  }
+  const task = isWriteRequest(msg) ? enqueueWrite(() => dispatch(msg)) : dispatch(msg);
+  inFlight.add(task);
+  task.finally(() => {
+    inFlight.delete(task);
+    maybeExit();
+  });
+};
 process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf('\n')) >= 0) {
+  if (discardingOversized) {
+    const nl = chunk.indexOf('\n');
+    if (nl < 0) return;
+    discardingOversized = false;
+    buf = chunk.slice(nl + 1);
+  } else {
+    buf += chunk;
+  }
+  while (true) {
+    const nl = buf.indexOf('\n');
+    if (nl < 0) {
+      if (Buffer.byteLength(buf, 'utf8') > MAX_STDIN_BYTES) {
+        buf = '';
+        discardingOversized = true;
+        sendError(null, -32600, 'Invalid Request: message exceeds 16 MiB limit');
+      }
+      break;
+    }
     const line = buf.slice(0, nl).trim();
     buf = buf.slice(nl + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch {
-      sendError(null, -32700, 'Parse error');
-      continue;
-    }
-    queue = queue.then(() => dispatch(msg));
+    handleLine(line);
   }
 });
 process.stdin.on('end', () => {
-  if (buf.trim()) {
-    try {
-      const msg = JSON.parse(buf.trim());
-      queue = queue.then(() => dispatch(msg));
-    } catch {
-      sendError(null, -32700, 'Parse error');
-    }
+  if (!discardingOversized && buf.trim()) {
+    handleLine(buf.trim());
   }
-  queue.finally(() => process.exit(0));
+  stdinEnded = true;
+  maybeExit();
 });

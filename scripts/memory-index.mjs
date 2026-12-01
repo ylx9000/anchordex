@@ -20,6 +20,7 @@ import {
   NOISE_RE,
   DAILY_RE,
 } from './memory-lib.mjs';
+import { expandSearchTerms, loadTaxonomy, buildTagVocab, CJK_TAG_RE } from './memory-search.mjs';
 
 const STALE_DAYS = 60, ENV_DAYS = 30;
 const OUT = path.join(VAULT, '00-System', 'INDEX.md');
@@ -137,7 +138,7 @@ const activeRows = rows.filter((r) => !r.isRetired);
 const retiredRows = rows.filter((r) => r.isRetired);
 const appliesCount = activeRows.filter((r) => r.appliesWhen).length;
 
-const byDir = {};
+const byDir = Object.create(null);
 for (const r of activeRows) (byDir[r.dir] = byDir[r.dir] || []).push(r);
 
 const Q = '\u0060';
@@ -240,19 +241,30 @@ if (WRITE) {
 
   const idxSt = fs.statSync(OUT);
   const fullSt = fs.statSync(OUT_FULL);
-  const dirMtimes = {};
+  let synMtimeMs = 0;
+  try { synMtimeMs = fs.statSync(path.join(VAULT, '00-System', 'synonyms.json')).mtimeMs; } catch {}
+  const dirMtimes = Object.create(null);
   for (const relDir of collectVaultDirs(VAULT)) {
     const dp = relDir === '.' ? VAULT : path.join(VAULT, relDir.replace(/\//g, path.sep));
     try { dirMtimes[relDir] = fs.statSync(dp).mtimeMs; } catch {}
   }
-  const tagFreq = {};
+  const tagFreq = Object.create(null);
   for (const c of cacheCards) {
     if (c.isRetired) continue;
     for (const t of (c.tags || [])) {
       const tl = String(t).trim().toLowerCase();
-      if (/^[\u4e00-\u9fff]{2,6}$/.test(tl) || /^[a-z0-9._-]{2,24}$/.test(tl)) {
+      if (tl !== '__proto__' && (CJK_TAG_RE.test(tl) || /^[a-z0-9._-]{2,24}$/.test(tl))) {
         tagFreq[tl] = (tagFreq[tl] || 0) + 1;
       }
+    }
+  }
+  const tax = loadTaxonomy();
+  const tagVocab = buildTagVocab(tagFreq, activeRows.length || 1);
+  for (const c of cacheCards) {
+    const nwLow = String(c.notWhen || '').trim().toLowerCase();
+    if (nwLow) {
+      const parsedNw = expandSearchTerms(nwLow, tagVocab, tax);
+      c.notWhenParsed = { words: parsedNw.words, bigrams: parsedNw.bigrams };
     }
   }
   const fpRaw = cacheCards
@@ -271,6 +283,7 @@ if (WRITE) {
     indexMtimeMs: idxSt.mtimeMs,
     indexSize: idxSt.size,
     fullMtimeMs: fullSt.mtimeMs,
+    synonymsMtimeMs: synMtimeMs,
     dirMtimes,
     tagFreq,
     cards: cacheCards,

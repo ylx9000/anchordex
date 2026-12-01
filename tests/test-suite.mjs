@@ -817,6 +817,198 @@ async function main() {
     assert.ok(!serializedSess.includes(switchHome), 'Harvest output replaces os.homedir() prefix');
     assert.ok(serializedSess.includes('<redacted-secret>') && serializedSess.includes('<redacted-email>') && serializedSess.includes('~'), 'Harvest output inserts redaction placeholders');
 
+    // 21. Security regressions: dangling/file symlinks, .state skip, root vault, auditCard superseded_by traversal, parseCard proto/empty FM
+    const { walk: walkVault, auditCard: auditLibCard } = await import('../scripts/memory-lib.mjs');
+    const fsRoot = path.parse(TMP_ROOT).root;
+    const rootResolved = safeResolveRel('08-Mistakes/root-probe.md', fsRoot);
+    assert.equal(rootResolved.norm, '08-Mistakes/root-probe.md', 'safeResolveRel works with filesystem root without double slash');
+    assert.ok(!rootResolved.abs.includes(path.sep + path.sep), 'safeResolveRel root vault path has no double separator');
+
+    const emptyFm = parseLibCard('---\n---\nEmpty FM body.\n');
+    assert.ok(emptyFm.fm !== null && Object.getPrototypeOf(emptyFm.fm) === null, 'parseCard handles empty frontmatter with null-prototype object');
+    assert.equal(emptyFm.body.trim(), 'Empty FM body.');
+
+    const protoFm = parseLibCard('---\n__proto__: evil\nconstructor: evil\nprototype: evil\ntitle: SafeTitle\n---\nBody\n');
+    assert.equal(protoFm.fm.title, 'SafeTitle');
+    assert.equal(Object.getPrototypeOf(protoFm.fm), null);
+    assert.equal(protoFm.fm.constructor, undefined, 'parseCard ignores constructor key');
+    assert.equal(protoFm.fm.prototype, undefined, 'parseCard ignores prototype key');
+
+    const outsideAuditFile = path.join(TMP_ROOT, 'outside-audit-probe.md');
+    fs.writeFileSync(outsideAuditFile, 'outside secret\n', 'utf8');
+    const travAudit1 = auditLibCard('08-Mistakes/trav1.md', '---\nstatus: superseded\nsuperseded_by: ../../etc/passwd\n---\nBody', Date.now(), { vault: VAULT });
+    assert.ok(travAudit1.flags.some((f) => f.code === 'BROKEN_SUPERSEDE'), 'auditCard rejects ../../etc/passwd superseded_by');
+    const travAudit2 = auditLibCard('08-Mistakes/trav2.md', '---\nstatus: superseded\nsuperseded_by: ../outside-audit-probe.md\n---\nBody', Date.now(), { vault: VAULT });
+    assert.ok(travAudit2.flags.some((f) => f.code === 'BROKEN_SUPERSEDE'), 'auditCard refuses probing existing file outside vault via superseded_by');
+
+    const stateHiddenDir = path.join(VAULT, '.state');
+    fs.mkdirSync(stateHiddenDir, { recursive: true });
+    fs.writeFileSync(path.join(stateHiddenDir, 'ignored.md'), '# ignored\n', 'utf8');
+    assert.ok(!walkVault(VAULT, []).some((p) => p.includes('.state')), 'walk() skips .state directory');
+    fs.rmSync(stateHiddenDir, { recursive: true, force: true });
+
+    const danglingLink = path.join(VAULT, '08-Mistakes', '_dangling-link.md');
+    const extMdLink = path.join(VAULT, '08-Mistakes', '_ext-md-link.md');
+    let fileSymlinkOk = false;
+    try {
+      fs.symlinkSync(path.join(TMP_ROOT, 'does-not-exist-target.md'), danglingLink, 'file');
+      fs.symlinkSync(outsideAuditFile, extMdLink, 'file');
+      fileSymlinkOk = true;
+    } catch (e) {
+      if (e.code !== 'EPERM' && e.code !== 'EACCES') throw e;
+    }
+    if (fileSymlinkOk) {
+      try {
+        assert.throws(() => safeResolveRel('08-Mistakes/_dangling-link.md', VAULT), 'safeResolveRel rejects dangling symlink');
+        assert.throws(() => safeResolveRel('08-Mistakes/_ext-md-link.md', VAULT), 'safeResolveRel rejects external .md symlink');
+        const walked = walkVault(VAULT, []);
+        assert.ok(!walked.some((p) => p.endsWith('_dangling-link.md') || p.endsWith('_ext-md-link.md')), 'walk() skips symlinks');
+      } finally {
+        try { fs.unlinkSync(danglingLink); } catch {}
+        try { fs.unlinkSync(extMdLink); } catch {}
+      }
+    }
+
+    // 22. MCP prototype dispatch, NaN guards, backup traversal guard, batch -32600, resources/read -32602
+    const mcpSecVault = path.join(TMP_ROOT, 'mcp-sec-vault');
+    const mcpSecCache = path.join(TMP_ROOT, 'mcp-sec-cache');
+    const mcpSecBackup = path.join(TMP_ROOT, 'mcp-sec-backups');
+    const mcpSecEnv = { ...process.env, MEMORY_VAULT_DIR: mcpSecVault, MEMORY_VAULT_CACHE_DIR: mcpSecCache, MEMORY_VAULT_BACKUP_DIR: mcpSecBackup };
+    const secMcp = new McpClient(mcpSecEnv);
+    try {
+      await secMcp.request('initialize', { protocolVersion: '2024-11-05', clientInfo: { name: 'sec-test', version: '1.0' } });
+      secMcp.notify('notifications/initialized', {});
+
+      for (const badTool of ['toString', 'constructor', 'valueOf', '__proto__']) {
+        await assert.rejects(
+          secMcp.request('tools/call', { name: badTool, arguments: {} }),
+          (err) => JSON.parse(err.message).code === -32601,
+          `tools/call "${badTool}" returns -32601 Unknown tool`,
+        );
+      }
+
+      await assert.rejects(
+        secMcp.request('resources/read', { uri: 'memory://card/../../etc/passwd' }),
+        (err) => JSON.parse(err.message).code === -32602,
+        'resources/read path traversal returns -32602 Invalid params',
+      );
+
+      // Batch array request returns -32600 Invalid Request
+      const batchResp = await new Promise((resolve, reject) => {
+        const proc = spawn(process.execPath, [path.join(REPO_ROOT, 'scripts', 'memory-mcp-server.mjs')], {
+          cwd: REPO_ROOT, env: mcpSecEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        });
+        let bOut = '';
+        const t = setTimeout(() => { proc.kill(); reject(new Error('batch timeout')); }, 5000);
+        proc.stdout.on('data', (c) => {
+          bOut += c.toString('utf8');
+          const nl = bOut.indexOf('\n');
+          if (nl >= 0) {
+            clearTimeout(t);
+            proc.stdin.end();
+            resolve(JSON.parse(bOut.slice(0, nl)));
+          }
+        });
+        proc.stdin.write('[{"jsonrpc":"2.0","id":1,"method":"ping"}]\n');
+      });
+      assert.equal(batchResp.error?.code, -32600, 'JSON-RPC batch array returns -32600 Invalid Request');
+
+      // NaN resilience for memory_index, memory_search, memory_harvest
+      const idxNan = await secMcp.callTool('memory_index', { action: 'read', max_chars: 'abc' });
+      assert.ok(idxNan.content.includes('Memory Vault Index'), 'memory_index max_chars="abc" falls back cleanly');
+      const searchNan = await secMcp.callTool('memory_search', { query: 'Memory', limit: 'abc' });
+      assert.ok(Array.isArray(searchNan.results), 'memory_search limit="abc" falls back cleanly');
+      const harvestNan = await secMcp.callTool('memory_harvest', { days: 'abc', client: 'claude', limit: 'xyz' });
+      assert.ok(Array.isArray(harvestNan.sessions), 'memory_harvest days/limit non-numeric falls back cleanly');
+
+      // Backup directory traversal via crafted frontmatter created field
+      const travCreatedRel = '08-Mistakes/_created-trav.md';
+      const travCreatedAbs = path.join(mcpSecVault, travCreatedRel.replace(/\//g, path.sep));
+      fs.writeFileSync(travCreatedAbs, '---\nkind: mistake\ntitle: Crafted Created\ntags: [sec]\nstatus: approved\ncreated: ../../escape-backup\nupdated: 2026-11-28\napplies_when: Testing backup path traversal resistance\n---\n\nOld body.\n', 'utf8');
+      const owRes = await secMcp.callTool('memory_write', {
+        rel: travCreatedRel,
+        kind: 'mistake',
+        title: 'Crafted Created',
+        tags: ['sec'],
+        applies_when: 'Testing backup path traversal resistance',
+        body: 'Overwritten body (tested locally).',
+        overwrite: true,
+      });
+      assert.ok(owRes.backupPath, 'overwrite creates backup');
+      const relBackup = path.relative(path.resolve(mcpSecBackup), path.resolve(owRes.backupPath));
+      assert.ok(!relBackup.startsWith('..') && !path.isAbsolute(relBackup), `backupPath stays inside BACKUP_ROOT: ${owRes.backupPath}`);
+    } finally {
+      await secMcp.close();
+    }
+
+    // 23. constructor tag IDF safety & poisoned cache.json rel sandbox
+    const protoSearchVault = path.join(TMP_ROOT, 'proto-search-vault');
+    const protoSearchCache = path.join(TMP_ROOT, 'proto-search-cache');
+    fs.mkdirSync(path.join(protoSearchVault, '07-Tools'), { recursive: true });
+    fs.mkdirSync(path.join(protoSearchVault, '00-System'), { recursive: true });
+    fs.writeFileSync(path.join(protoSearchVault, '07-Tools', 'ctor-tag.md'), `---\nkind: tool\ntitle: Constructor Tag Probe\ntags: [constructor, toString, ctor-probe]\nstatus: approved\ncreated: ${today}\nupdated: ${today}\napplies_when: Testing prototype-named tags in IDF calculation\n---\n\nWorks cleanly.\n`, 'utf8');
+    const protoEnv = { ...process.env, MEMORY_VAULT_DIR: protoSearchVault, MEMORY_VAULT_CACHE_DIR: protoSearchCache };
+    delete protoEnv.MEMORY_VAULT_CACHE_FILE;
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'memory-index.mjs'), '--write'], { cwd: REPO_ROOT, env: protoEnv, stdio: 'ignore', windowsHide: true });
+    const ctorSearchOut = JSON.parse(execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'memory-search.mjs'), 'constructor ctor-probe', '--json'], { cwd: REPO_ROOT, env: protoEnv, encoding: 'utf8', windowsHide: true }));
+    assert.equal(ctorSearchOut.fromCache, true);
+    assert.equal(ctorSearchOut.results[0].rel, '07-Tools/ctor-tag.md');
+    assert.ok(Number.isFinite(ctorSearchOut.results[0].score), 'score remains finite with constructor tag');
+
+    // Poison cache file with traversal rel -> must fall back to uncached scan
+    const cacheFiles = fs.readdirSync(protoSearchCache).filter((n) => n.startsWith('memory-search-cache-'));
+    assert.equal(cacheFiles.length, 1);
+    const cacheFileAbs = path.join(protoSearchCache, cacheFiles[0]);
+    const poisoned = JSON.parse(fs.readFileSync(cacheFileAbs, 'utf8'));
+    poisoned.cards[0].rel = '../../outside.md';
+    fs.writeFileSync(cacheFileAbs, JSON.stringify(poisoned), 'utf8');
+    const afterPoisonOut = JSON.parse(execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'memory-search.mjs'), 'constructor ctor-probe', '--json'], { cwd: REPO_ROOT, env: protoEnv, encoding: 'utf8', windowsHide: true }));
+    assert.equal(afterPoisonOut.fromCache, false, 'Poisoned cache with ../ rel is rejected by safeResolveRel');
+    assert.equal(afterPoisonOut.results[0].rel, '07-Tools/ctor-tag.md');
+
+    // 24. installCodex TOML quote escaping & spliceCodexMcpBlock comment/multiline-array resilience
+    const { tomlString, spliceCodexMcpBlock } = await import('../scripts/install.mjs');
+    const trickyPath = 'C:\\dir\\with"quote\\bin\\server.mjs';
+    const escapedToml = tomlString(trickyPath);
+    assert.equal(JSON.parse(escapedToml), trickyPath, 'tomlString round-trips double quotes and backslashes cleanly');
+
+    const complexToml = [
+      '# [mcp_servers.memory_vault]',
+      'model = "gpt-5"',
+      '',
+      '[mcp_servers.memory_vault]',
+      'command = "node"',
+      'args = [',
+      '  "/old/path",',
+      '  ["/nested-brackets-in-array"]',
+      ']',
+      '',
+      '[mcp_servers.memory_vault.env]',
+      'MEMORY_VAULT_CLIENT = "codex"',
+      '# [mcp_servers.after_comment]',
+      '',
+      '[mcp_servers.other_tail]',
+      'command = "echo"',
+      '',
+    ].join('\n');
+    const newBlock = '[mcp_servers.memory_vault]\ncommand = "node"\nargs = ["/new/path"]\n\n[mcp_servers.memory_vault.env]\nMEMORY_VAULT_CLIENT = "codex"\n';
+    const splicedComplex = spliceCodexMcpBlock(complexToml, newBlock);
+    assert.equal(splicedComplex.found, true);
+    assert.ok(splicedComplex.text.startsWith('# [mcp_servers.memory_vault]'), 'spliceCodexMcpBlock does not confuse commented header with real table');
+    assert.ok(!splicedComplex.text.includes('/old/path') && !splicedComplex.text.includes('/nested-brackets-in-array'), 'spliceCodexMcpBlock replaces entire multiline array block without truncating');
+    assert.ok(splicedComplex.text.includes('[mcp_servers.other_tail]'), 'spliceCodexMcpBlock preserves trailing tables');
+
+    if (process.platform !== 'win32') {
+      const qHome = path.join(TMP_ROOT, 'quote-home');
+      const qVault = path.join(TMP_ROOT, 'vault-with-"quote');
+      fs.mkdirSync(path.join(qHome, '.codex'), { recursive: true });
+      execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'install.mjs'), '--target=codex', '--vault', qVault], {
+        cwd: REPO_ROOT, env: { ...process.env, HOME: qHome }, encoding: 'utf8', windowsHide: true,
+      });
+      const qToml = fs.readFileSync(path.join(qHome, '.codex', 'config.toml'), 'utf8');
+      assert.ok(qToml.includes(JSON.stringify(qVault)), 'installCodex escapes double quotes in vault path');
+    }
+
     console.log('ALL TEST SUITE CHECKS PASSED ✓');
   } finally {
     // Clean up plugin .state files written during test if any, plus TMP_ROOT

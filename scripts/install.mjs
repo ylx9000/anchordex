@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { writeFileAtomic, scanVault } from './memory-lib.mjs';
+import { writeFileAtomic, scanVault, isMainModule } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -14,7 +14,7 @@ const HOME = os.homedir();
 const MAX_BACKUPS = 3;
 
 const argv = process.argv.slice(2);
-if (argv.includes('--help') || argv.includes('-h')) {
+function printHelp() {
   console.log(`Usage: node scripts/install.mjs [--target antigravity|codex|claude|cursor|dsh|skill|auto|all] [--vault <dir>] [--skill-dir <dir>] [--uninstall] [--dry-run] [--no-mcp] [--status]
 
 Options:
@@ -25,10 +25,18 @@ Options:
   --no-mcp      Install skill & scripts only without modifying MCP config files
   --dry-run     Print planned actions without writing or deleting files
   --status      Read-only cross-client installation & vault alignment report`);
-  process.exit(0);
 }
 
-const argOf = (k, d) => { const i = argv.indexOf(k); return i >= 0 && ARGV_SAFE(i) ? argv[i + 1] : d; };
+const argOf = (k, d) => {
+  const eqPrefix = `${k}=`;
+  const eqArg = argv.find((a) => a.startsWith(eqPrefix));
+  if (eqArg !== undefined) {
+    const val = eqArg.slice(eqPrefix.length);
+    return val !== '' ? val : d;
+  }
+  const i = argv.indexOf(k);
+  return i >= 0 && ARGV_SAFE(i) ? argv[i + 1] : d;
+};
 function ARGV_SAFE(i) { return i + 1 < argv.length && !argv[i + 1].startsWith('--'); }
 const TARGET = argOf('--target', 'antigravity').toLowerCase();
 const DRY = argv.includes('--dry-run');
@@ -46,17 +54,18 @@ function resolveHome(p) {
 }
 
 const VAULT_DIR = resolveHome(RAW_VAULT || process.env.MEMORY_VAULT_DIR || path.join(HOME, '.memory-vault'));
-const normCmp = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+const normCmp = (p) => ((process.platform === 'win32' || process.platform === 'darwin') ? path.resolve(p).toLowerCase() : path.resolve(p));
 
 function copyDirSync(src, dst) {
   if (DRY) return;
   fs.mkdirSync(dst, { recursive: true });
   for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    if (e.isSymbolicLink()) continue;
     if (e.name === '.git' || e.name === '.state' || e.name === 'node_modules') continue;
     const sp = path.join(src, e.name);
     const dp = path.join(dst, e.name);
     if (e.isDirectory()) copyDirSync(sp, dp);
-    else fs.copyFileSync(sp, dp);
+    else if (e.isFile()) fs.copyFileSync(sp, dp);
   }
 }
 
@@ -70,7 +79,7 @@ function removeDirSafe(dirPath, label) {
   if (!fs.existsSync(dirPath)) return;
   const abs = path.resolve(dirPath);
   const root = path.parse(abs).root;
-  if (abs === root || normCmp(abs) === normCmp(HOME)) {
+  if (normCmp(abs) === normCmp(root) || normCmp(abs) === normCmp(HOME)) {
     console.log(`[${label}] Skipping ${dirPath}: refuses to remove filesystem root or HOME.`);
     return;
   }
@@ -182,19 +191,26 @@ function stripJsoncCommentsAndTrailingCommas(raw) {
   return cleaned;
 }
 
-function readJsonSafe(filePath) {
+function readJsonSafe(filePath, { throwOnCorrupt = false } = {}) {
   let raw = '';
   try {
     raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  } catch {
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    console.error(`[install] Failed to read JSON config ${filePath}: ${err?.message || err}`);
+    if (throwOnCorrupt) throw err;
     return null;
   }
+  if (!raw.trim()) return null;
   try {
     return JSON.parse(raw);
   } catch {
     try {
       return JSON.parse(stripJsoncCommentsAndTrailingCommas(raw));
-    } catch {
+    } catch (parseErr) {
+      const msg = `[install] Corrupted JSON config in ${filePath}: ${parseErr?.message || parseErr}`;
+      console.error(msg);
+      if (throwOnCorrupt) throw new Error(msg);
       return null;
     }
   }
@@ -225,39 +241,128 @@ function detectClients() {
   return found;
 }
 
+function scanTomlLines(rawToml) {
+  const lines = String(rawToml || '').split(/\r?\n/);
+  const result = [];
+  let multilineQuote = '';
+  let bracketDepth = 0;
+
+  for (const line of lines) {
+    let tableHeader = null;
+    if (!multilineQuote && bracketDepth === 0) {
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith('#')) {
+        let noComment = '';
+        let q = '';
+        let esc = false;
+        for (let i = 0; i < trimmed.length; i++) {
+          const ch = trimmed[i];
+          if (q) {
+            noComment += ch;
+            if (esc) esc = false;
+            else if (ch === '\\' && q === '"') esc = true;
+            else if (ch === q) q = '';
+          } else if (ch === '"' || ch === "'") {
+            q = ch;
+            noComment += ch;
+          } else if (ch === '#') {
+            break;
+          } else {
+            noComment += ch;
+          }
+        }
+        const hdrClean = noComment.trim();
+        if (!hdrClean.includes('=')) {
+          const dbl = hdrClean.match(/^\[\[(.+)\]\]$/);
+          const sgl = !dbl ? hdrClean.match(/^\[([^\[\]]+)\]$/) : null;
+          const inner = (dbl ? dbl[1] : (sgl ? sgl[1] : '')).trim();
+          if (inner) tableHeader = inner.replace(/\s*\.\s*/g, '.');
+        }
+      }
+    }
+
+    result.push({ line, tableHeader });
+
+    let i = 0;
+    let inlineQuote = '';
+    let esc = false;
+    while (i < line.length) {
+      if (multilineQuote) {
+        if (multilineQuote === '"""') {
+          if (esc) { esc = false; i++; continue; }
+          if (line[i] === '\\') { esc = true; i++; continue; }
+          if (line.startsWith('"""', i)) { multilineQuote = ''; i += 3; continue; }
+          i++;
+        } else {
+          if (line.startsWith("'''", i)) { multilineQuote = ''; i += 3; continue; }
+          i++;
+        }
+        continue;
+      }
+      if (inlineQuote) {
+        if (inlineQuote === '"' && esc) { esc = false; i++; continue; }
+        if (inlineQuote === '"' && line[i] === '\\') { esc = true; i++; continue; }
+        if (line[i] === inlineQuote) { inlineQuote = ''; i++; continue; }
+        i++;
+        continue;
+      }
+      const ch = line[i];
+      if (ch === '#') break;
+      if (line.startsWith('"""', i)) { multilineQuote = '"""'; i += 3; continue; }
+      if (line.startsWith("'''", i)) { multilineQuote = "'''"; i += 3; continue; }
+      if (ch === '"' || ch === "'") { inlineQuote = ch; i++; continue; }
+      if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      i++;
+    }
+  }
+  return result;
+}
+
 function inspectCodexMcp(cfgPath) {
   try {
     const raw = fs.readFileSync(cfgPath, 'utf8');
-    if (!/^\s*\[mcp_servers\.memory_vault\]\s*(?:#.*)?$/m.test(raw)) return { registered: false, vaultDir: '' };
-    const sec = raw.split('[mcp_servers.memory_vault.env]')[1] || '';
-    const nextHdr = sec.search(/^\s*\[/m);
-    const envBlock = nextHdr >= 0 ? sec.slice(0, nextHdr) : sec;
-    const m = envBlock.match(/MEMORY_VAULT_DIR\s*=\s*"([^"]+)"/);
-    return { registered: true, vaultDir: m ? resolveHome(m[1].replace(/\\\\/g, '\\')) : '' };
+    const scanned = scanTomlLines(raw);
+    const hasServer = scanned.some((x) => x.tableHeader === 'mcp_servers.memory_vault');
+    if (!hasServer) return { registered: false, vaultDir: '' };
+    const envStart = scanned.findIndex((x) => x.tableHeader === 'mcp_servers.memory_vault.env');
+    if (envStart < 0) return { registered: true, vaultDir: '' };
+    const envLines = [];
+    for (let i = envStart + 1; i < scanned.length; i++) {
+      if (scanned[i].tableHeader !== null) break;
+      envLines.push(scanned[i].line);
+    }
+    const envBlock = envLines.join('\n');
+    const m = envBlock.match(/^\s*MEMORY_VAULT_DIR\s*=\s*("(?:[^"\\]|\\.)*")/m);
+    let vaultDir = '';
+    if (m) {
+      try { vaultDir = resolveHome(JSON.parse(m[1])); }
+      catch { vaultDir = resolveHome(m[1].slice(1, -1).replace(/\\\\/g, '\\')); }
+    }
+    return { registered: true, vaultDir };
   } catch {
     return { registered: false, vaultDir: '' };
   }
 }
 
 function spliceCodexMcpBlock(rawToml, replacementBlock = '') {
-  const lines = String(rawToml || '').split(/\r?\n/);
-  const hdrRe = /^\s*\[mcp_servers\.memory_vault\]\s*(?:#.*)?$/;
-  const envHdrRe = /^\s*\[mcp_servers\.memory_vault\.env\]\s*(?:#.*)?$/;
-  const anyHdrRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
-  const start = lines.findIndex((l) => hdrRe.test(l));
+  const scanned = scanTomlLines(rawToml);
+  const start = scanned.findIndex((x) => x.tableHeader === 'mcp_servers.memory_vault');
   if (start < 0) {
     if (!replacementBlock) return { found: false, text: rawToml };
     const trimmed = String(rawToml || '').replace(/\s+$/, '');
     const joined = trimmed ? `${trimmed}\n\n${replacementBlock.trimStart()}` : replacementBlock.trimStart();
     return { found: false, text: joined };
   }
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (anyHdrRe.test(lines[i]) && !envHdrRe.test(lines[i])) {
+  let end = scanned.length;
+  for (let i = start + 1; i < scanned.length; i++) {
+    const hdr = scanned[i].tableHeader;
+    if (hdr !== null && hdr !== 'mcp_servers.memory_vault.env') {
       end = i;
       break;
     }
   }
+  const lines = scanned.map((x) => x.line);
   const before = lines.slice(0, start);
   while (before.length && before[before.length - 1].trim() === '') before.pop();
   const after = lines.slice(end);
@@ -366,12 +471,13 @@ function initVaultSkeleton() {
   if (!fs.existsSync(tplRoot)) return;
   const walkTpl = (src, dst) => {
     for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+      if (e.isSymbolicLink()) continue;
       const sp = path.join(src, e.name);
       const dp = path.join(dst, e.name);
       if (e.isDirectory()) {
         if (!DRY) fs.mkdirSync(dp, { recursive: true });
         walkTpl(sp, dp);
-      } else if (!fs.existsSync(dp)) {
+      } else if (e.isFile() && !fs.existsSync(dp)) {
         copyFileSafe(sp, dp);
       }
     }
@@ -424,11 +530,17 @@ function installAntigravity() {
   copyFileSafe(path.join(REPO_ROOT, 'package.json'), path.join(dest, 'package.json'));
 
   const hooksObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'hooks.json'), 'utf8'));
-  const quoteArg = (p) => `"${String(p).replace(/"/g, '\\"')}"`;
+  const quoteArg = (p) => {
+    const s = String(p).replace(/^["']|["']$/g, '');
+    if (process.platform === 'win32') return `"${s.replace(/"/g, '\\"')}"`;
+    return `'${s.replace(/'/g, "'\\''")}'`;
+  };
   const nodeExe = quoteArg(process.execPath);
   const patchCmd = (c) => {
-    const withScript = String(c).replace(/\.\/(scripts\/[^\s"']+)/g, (_, rel) => quoteArg(path.join(dest, rel.replace(/\//g, path.sep))));
-    return withScript.replace(/^node\s+/, `${nodeExe} `);
+    const withScript = String(c).replace(/(["']?)\.\/(scripts\/[^\s"']+)\1/g, (_, _q, rel) =>
+      quoteArg(path.join(dest, rel.replace(/\//g, path.sep))),
+    );
+    return withScript.replace(/^(["']?)node\1\s+/, `${nodeExe} `);
   };
   for (const entry of Object.values(hooksObj)) {
     for (const arr of Object.values(entry)) {
@@ -443,6 +555,8 @@ function installAntigravity() {
   syncPluginConfig(dest);
 
   if (!NO_MCP) {
+    // Antigravity plugin convention uses hyphenated "memory-vault" (aligned with mcp_config.json.template & SKILL.md);
+    // Claude Code, Cursor, and Codex use underscore "memory_vault".
     const mcpCfg = {
       mcpServers: {
         'memory-vault': buildMcpEntry(path.join(dest, 'scripts', 'memory-mcp-server.mjs'), 'antigravity'),
@@ -453,7 +567,7 @@ function installAntigravity() {
 }
 
 function registerJsonMcp(mcpPath, skillDir, clientName, label) {
-  let cur = readJsonSafe(mcpPath);
+  let cur = readJsonSafe(mcpPath, { throwOnCorrupt: true });
   if (!cur || typeof cur !== 'object' || Array.isArray(cur)) cur = {};
   cur.mcpServers = cur.mcpServers || {};
   cur.mcpServers.memory_vault = buildMcpEntry(path.join(skillDir, 'scripts', 'memory-mcp-server.mjs'), clientName);
@@ -463,7 +577,7 @@ function registerJsonMcp(mcpPath, skillDir, clientName, label) {
 
 function unregisterJsonMcp(mcpPath, label) {
   if (!fs.existsSync(mcpPath)) return;
-  const cur = readJsonSafe(mcpPath);
+  const cur = readJsonSafe(mcpPath, { throwOnCorrupt: true });
   if (!cur || !cur.mcpServers || (!cur.mcpServers.memory_vault && !cur.mcpServers['memory-vault'])) return;
   console.log(`[${label}] Removing MCP registration from ${mcpPath}`);
   delete cur.mcpServers.memory_vault;
@@ -484,19 +598,23 @@ function installCursor() {
   if (!NO_MCP) registerJsonMcp(path.join(HOME, '.cursor', 'mcp.json'), skillDir, 'cursor', 'cursor');
 }
 
+function tomlString(val) {
+  return JSON.stringify(String(val));
+}
+
 function installCodex() {
   const skillDir = path.join(HOME, '.codex', 'skills', 'memory-vault');
   installSkillBundle(skillDir);
   if (!NO_MCP) {
     const cfgPath = path.join(HOME, '.codex', 'config.toml');
-    const mcpScript = path.join(skillDir, 'scripts', 'memory-mcp-server.mjs').replace(/\\/g, '\\\\');
-    const cmdExe = process.execPath.replace(/\\/g, '\\\\');
+    const mcpScript = tomlString(path.join(skillDir, 'scripts', 'memory-mcp-server.mjs'));
+    const cmdExe = tomlString(process.execPath);
     const envLines = ['MEMORY_VAULT_CLIENT = "codex"'];
-    if (RAW_VAULT) envLines.push(`MEMORY_VAULT_DIR = "${VAULT_DIR.replace(/\\/g, '\\\\')}"`);
+    if (RAW_VAULT) envLines.push(`MEMORY_VAULT_DIR = ${tomlString(VAULT_DIR)}`);
     const block = [
       '[mcp_servers.memory_vault]',
-      `command = "${cmdExe}"`,
-      `args = ["${mcpScript}"]`,
+      `command = ${cmdExe}`,
+      `args = [${mcpScript}]`,
       '',
       '[mcp_servers.memory_vault.env]',
       ...envLines,
@@ -554,63 +672,71 @@ function uninstallDsh() {
   removeDirSafe(path.join(HOME, '.dsh', 'skills', 'memory-vault'), 'dsh');
 }
 
-if (STATUS) {
-  printStatus();
-  process.exit(0);
-}
+export { tomlString, spliceCodexMcpBlock, inspectCodexMcp, readJsonSafe };
 
-let targets;
-if (TARGET === 'all') {
-  targets = ['antigravity', 'codex', 'claude', 'cursor', 'dsh'];
-} else if (TARGET === 'auto') {
-  targets = detectClients();
-  if (targets.length === 0) {
-    console.log('No supported agent config directories detected (~/.gemini, ~/.codex, ~/.claude, ~/.claude.json, ~/.cursor, ~/.dsh).');
-    if (!UNINSTALL) {
-      console.log('Run explicitly with: node scripts/install.mjs --target <antigravity|codex|claude|cursor|dsh>');
-      console.log('Or install standalone: node scripts/install.mjs --target skill --skill-dir <dir> --no-mcp');
-    }
+if (isMainModule(import.meta.url)) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    printHelp();
     process.exit(0);
   }
-  console.log(`[auto] Detected clients: ${targets.join(', ')}`);
-} else {
-  targets = [TARGET];
-}
-
-for (const t of targets) {
-  if (!['antigravity', 'codex', 'claude', 'cursor', 'dsh', 'skill'].includes(t)) {
-    console.error('Unknown target: ' + t);
-    process.exit(2);
+  if (STATUS) {
+    printStatus();
+    process.exit(0);
   }
-  if (t === 'skill' && !CUSTOM_SKILL_DIR) {
-    console.error('--skill-dir <dir> is required when --target skill');
-    process.exit(2);
-  }
-}
 
-if (UNINSTALL) {
+  let targets;
+  if (TARGET === 'all') {
+    targets = ['antigravity', 'codex', 'claude', 'cursor', 'dsh'];
+  } else if (TARGET === 'auto') {
+    targets = detectClients();
+    if (targets.length === 0) {
+      console.log('No supported agent config directories detected (~/.gemini, ~/.codex, ~/.claude, ~/.claude.json, ~/.cursor, ~/.dsh).');
+      if (!UNINSTALL) {
+        console.log('Run explicitly with: node scripts/install.mjs --target <antigravity|codex|claude|cursor|dsh>');
+        console.log('Or install standalone: node scripts/install.mjs --target skill --skill-dir <dir> --no-mcp');
+      }
+      process.exit(0);
+    }
+    console.log(`[auto] Detected clients: ${targets.join(', ')}`);
+  } else {
+    targets = [TARGET];
+  }
+
   for (const t of targets) {
-    if (t === 'antigravity') uninstallAntigravity();
-    else if (t === 'codex') uninstallCodex();
-    else if (t === 'claude') uninstallClaude();
-    else if (t === 'cursor') uninstallCursor();
-    else if (t === 'dsh') uninstallDsh();
-    else if (t === 'skill') removeDirSafe(resolveHome(CUSTOM_SKILL_DIR), 'skill');
+    if (!['antigravity', 'codex', 'claude', 'cursor', 'dsh', 'skill'].includes(t)) {
+      console.error('Unknown target: ' + t);
+      process.exit(2);
+    }
+    if (t === 'skill' && !CUSTOM_SKILL_DIR) {
+      console.error('--skill-dir <dir> is required when --target skill');
+      process.exit(2);
+    }
   }
-  console.log(`[vault] Preserved user vault at ${VAULT_DIR} (never deleted by --uninstall).`);
-  console.log(DRY ? 'DRY_RUN_COMPLETE' : 'UNINSTALL_COMPLETE ✓');
-  process.exit(0);
+
+  if (UNINSTALL) {
+    for (const t of targets) {
+      if (t === 'antigravity') uninstallAntigravity();
+      else if (t === 'codex') uninstallCodex();
+      else if (t === 'claude') uninstallClaude();
+      else if (t === 'cursor') uninstallCursor();
+      else if (t === 'dsh') uninstallDsh();
+      else if (t === 'skill') removeDirSafe(resolveHome(CUSTOM_SKILL_DIR), 'skill');
+    }
+    console.log(`[vault] Preserved user vault at ${VAULT_DIR} (never deleted by --uninstall).`);
+    console.log(DRY ? 'DRY_RUN_COMPLETE' : 'UNINSTALL_COMPLETE ✓');
+    process.exit(0);
+  }
+
+  initVaultSkeleton();
+
+  for (const t of targets) {
+    if (t === 'antigravity') installAntigravity();
+    else if (t === 'codex') installCodex();
+    else if (t === 'claude') installClaude();
+    else if (t === 'cursor') installCursor();
+    else if (t === 'dsh') installDsh();
+    else if (t === 'skill') installSkillBundle(resolveHome(CUSTOM_SKILL_DIR));
+  }
+
+  console.log(DRY ? 'DRY_RUN_COMPLETE' : 'INSTALL_COMPLETE ✓');
 }
-
-initVaultSkeleton();
-
-for (const t of targets) {
-  if (t === 'antigravity') installAntigravity();
-  else if (t === 'codex') installCodex();
-  else if (t === 'claude') installClaude();
-  else if (t === 'cursor') installCursor();
-  else if (t === 'dsh') installDsh();
-  else if (t === 'skill') installSkillBundle(resolveHome(CUSTOM_SKILL_DIR));
-}
-
-console.log(DRY ? 'DRY_RUN_COMPLETE' : 'INSTALL_COMPLETE ✓');

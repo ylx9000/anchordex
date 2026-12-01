@@ -2,6 +2,39 @@
 
 All notable changes to AnchorDex are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v1.0.0-beta.2] - 2026-12-01
+
+Security hardening, protocol & parser resilience, read/write concurrency separation, and regression test coverage across all scripts and hooks.
+
+### Security & Hardening
+
+- **Path Sandbox & Symlink Defense (`memory-lib.mjs`, `memory-search.mjs`, `install.mjs`, hooks)**:
+  - Rewrote `realpathNearest()` and `safeResolveRel()` to detect symlinks with `fs.lstatSync()` at every component inside the vault, reject dangling symlinks and external symlink escapes, return canonical resolved paths to close TOCTOU windows, handle filesystem roots (`/` and `C:\`) without double separators, and normalize path comparisons consistently on Windows and macOS (`darwin`).
+  - Updated `walk()`, `collectVaultDirs()`, `copyDirSync()`, `initVaultSkeleton()`, and `memory-harvest.mjs` `collectFiles()` to skip symlinks and `.state` directories.
+  - Routed `auditCard()` `superseded_by` target checks and `memory-search.mjs` `tryLoadCache()` path/dir validations through `safeResolveRel()` so external paths are never probed.
+  - Validated `hook-post-tool.mjs`, `hook-stop.mjs`, and `hook-session-start.mjs` relative paths via `safeResolveRel()` and upgraded hook state/BOM writes to `writeFileAtomic()`.
+  - Validated `oldFm?.created` in MCP `memory_write` and `--date` in `memory-correct.mjs` against `/^\d{4}-\d{2}-\d{2}$/` before constructing backup directory paths.
+- **Prototype Pollution & Property Collision Guards**:
+  - Updated `parseCard()` to return `Object.create(null)` objects, reject `__proto__` / `constructor` / `prototype` frontmatter keys, and parse empty frontmatter (`---\n---`).
+  - Switched MCP tool dispatch (`TOOL_HANDLERS`), `tagFreq` (`memory-search.mjs`, `memory-index.mjs`), `errTexts` (`memory-harvest.mjs`), `memory-verify.mjs` dedup maps, and `memory-audit.mjs` `codes` to `Object.create(null)` + `Object.hasOwn()` checks (`"toString"` / `"constructor"` return `-32601 Unknown tool`).
+- **TOML Escaping & Parser Resilience (`install.mjs`)**:
+  - Switched `installCodex()` to `tomlString()` (`JSON.stringify`) for safe escaping of backslashes, quotes, and control characters; updated `inspectCodexMcp()` to parse escaped strings cleanly.
+  - Replaced regex-based Codex block splitting with `scanTomlLines()`, tracking comments (`#`), multiline strings (`"""`/`'''`), and bracket depth so nested/multiline arrays like `["/path"]` are never misread as section headers.
+  - Hardened `installAntigravity()` hook command quoting, `--key=value` parsing in `argOf()`, `normCmp()` root checks in `removeDirSafe()`, and corrupted JSON error reporting in `readJsonSafe()`.
+
+### Protocol, Performance & Search Quality
+
+- **MCP Server Robustness (`memory-mcp-server.mjs`)**:
+  - Eliminated `NaN` penetration in `memory_index` (`max_chars`), `memory_harvest` (`days`/`limit`), and `memory_search` (`limit`) via `parseIntParam()`.
+  - Added 16 MiB stdin line buffer limit, `process.stdin` error handling, JSON-RPC 2.0 batch rejection (`-32600`), and `-32602 Invalid params` on `resources/read` path traversal.
+  - Separated read-only concurrent dispatch (`ping`, `memory_index` read, `memory_search`, `memory_read`) from serialized write/heavy operations (`memory_write`, `memory_correct`, `memory_verify`, `memory_harvest`, `memory_index` rebuild) to prevent 30s head-of-line blocking.
+- **Search Engine & Index (`memory-search.mjs`, `memory-index.mjs`)**:
+  - Precomputed `not_when` tokenization during index/scan construction, tracked `synonyms.json` mtime in cache validation, emitted stderr warnings on malformed `synonyms.json`, removed single-letter English noise tokens, and expanded CJK matching to Extension A, Hiragana, Katakana, and Hangul.
+
+### Testing
+
+- Added regression tests in `tests/test-suite.mjs` covering dangling/external `.md` symlinks, `.state` exclusion, `auditCard` `superseded_by` traversal, empty & prototype-key frontmatter, MCP `-32601`/`-32600`/`-32602` & `NaN`/backup traversal guards, `constructor`-tag IDF safety, poisoned `cache.json` rejection, and `installCodex` TOML escaping & multiline array splicing.
+
 ## [v1.0.0-beta] - 2026-11-28
 
 Initial public release of **AnchorDex** (`anchordex`), packaged as a zero-dependency Agent Skill, stdio JSON-RPC 2.0 MCP server, lifecycle hook suite, and cross-client installer.

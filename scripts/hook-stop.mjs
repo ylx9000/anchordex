@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { VAULT, isVaultCard, parseCard, localDay, normalizeConvId } from './memory-lib.mjs';
+import { VAULT, isVaultCard, parseCard, localDay, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, '..');
@@ -29,7 +29,7 @@ function probeGitNewOrChanged(convId, postToolSet) {
   const baseline = parseBaseline(rawBase);
   if (!baseline) return { found, baseFile, baseline: null, currentDirty: null };
 
-  const currentDirty = {};
+  const currentDirty = Object.create(null);
   try {
     const out = execFileSync('git', ['-C', VAULT, 'status', '--porcelain', '-uall'], {
       encoding: 'utf8',
@@ -43,7 +43,8 @@ function probeGitNewOrChanged(convId, postToolSet) {
       if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
       rel = rel.replace(/^"|"$/g, '').replace(/\\/g, '/');
       if (!isVaultCard(rel)) continue;
-      const abs = path.join(VAULT, rel.replace(/\//g, path.sep));
+      let abs;
+      try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
       let mtimeMs = 0;
       try { mtimeMs = fs.statSync(abs).mtimeMs; } catch { continue; }
       currentDirty[rel] = mtimeMs;
@@ -94,18 +95,19 @@ async function main() {
   if (touched.length === 0) {
     if (gitProbe.baseline && gitProbe.currentDirty) {
       try {
-        fs.writeFileSync(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: gitProbe.currentDirty }), 'utf8');
+        writeFileAtomic(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: gitProbe.currentDirty }));
       } catch {}
     }
     return allowStop();
   }
 
   for (const rel of gitChanged) {
-    const abs = path.join(VAULT, rel.replace(/\//g, path.sep));
+    let abs;
+    try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
     try {
       const buf = fs.readFileSync(abs);
       if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
-        fs.writeFileSync(abs, buf.subarray(3));
+        writeFileAtomic(abs, buf.subarray(3));
         if (gitProbe.currentDirty) {
           try { gitProbe.currentDirty[rel] = fs.statSync(abs).mtimeMs; } catch {}
         }
@@ -120,7 +122,8 @@ async function main() {
   const srcTag = (rel) => (gitOnlySet.has(rel) ? ' [git-delta]' : '');
 
   for (const rel of touched) {
-    const abs = path.join(VAULT, rel.replace(/\//g, path.sep));
+    let abs;
+    try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
     if (!fs.existsSync(abs) || !isVaultCard(rel)) continue;
     const text = fs.readFileSync(abs, 'utf8');
     const parsed = parseCard(text);
@@ -143,7 +146,7 @@ async function main() {
   if (verifyTargets.length > 0 && verifyTargets.length <= 6) {
     for (const rel of verifyTargets) {
       try {
-        execFileSync(process.execPath, [path.join(HERE, 'memory-verify.mjs'), rel, '--json'], {
+        execFileSync(process.execPath, [path.join(HERE, 'memory-verify.mjs'), '--json', '--', rel], {
           windowsHide: true,
           timeout: 15000,
           stdio: 'ignore',
@@ -182,19 +185,18 @@ async function main() {
     const remainingPost = postToolTouched.filter((r) => issueRels.has(r));
     if (remainingPost.length > 0) {
       try {
-        fs.mkdirSync(STATE_DIR, { recursive: true });
-        fs.writeFileSync(stateFile, JSON.stringify(remainingPost), 'utf8');
+        writeFileAtomic(stateFile, JSON.stringify(remainingPost));
       } catch {}
     } else if (fs.existsSync(stateFile)) {
       try { fs.unlinkSync(stateFile); } catch {}
     }
     if (gitProbe.baseline && gitProbe.currentDirty) {
-      const partialFiles = { ...gitProbe.baseline.files };
+      const partialFiles = Object.assign(Object.create(null), gitProbe.baseline.files);
       for (const [rel, mt] of Object.entries(gitProbe.currentDirty)) {
         if (!issueRels.has(rel)) partialFiles[rel] = mt;
       }
       try {
-        fs.writeFileSync(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: partialFiles }), 'utf8');
+        writeFileAtomic(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: partialFiles }));
       } catch {}
     }
     process.stdout.write(JSON.stringify({
@@ -220,7 +222,7 @@ async function main() {
 
   if (gitProbe.baseline && gitProbe.currentDirty) {
     try {
-      fs.writeFileSync(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: gitProbe.currentDirty }), 'utf8');
+      writeFileAtomic(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: gitProbe.currentDirty }));
     } catch {}
   }
 
