@@ -32,6 +32,7 @@
     "node": ">=20.0.0"
   },
   "bin": {
+    "anchordex": "./scripts/cli.mjs",
     "anchordex-mcp": "./scripts/memory-mcp-server.mjs",
     "anchordex-install": "./scripts/install.mjs",
     "memory-vault-mcp": "./scripts/memory-mcp-server.mjs",
@@ -42,12 +43,18 @@
     "status": "node ./scripts/install.mjs --status",
     "check": "node ./scripts/ci-check.mjs",
     "test": "node ./tests/test-suite.mjs",
-    "test:eval": "node ./tests/test-search-eval.mjs"
+    "test:eval": "node ./tests/test-search-eval.mjs",
+    "prepublishOnly": "npm run check && npm test && npm run test:eval"
   },
   "keywords": [
     "agent-skills",
+    "ai-agents",
+    "coding-agent",
     "mcp",
+    "mcp-server",
     "memory",
+    "memory-vault",
+    "llm-memory",
     "claude-code",
     "codex",
     "antigravity",

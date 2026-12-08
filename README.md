@@ -7,7 +7,10 @@
 
 # AnchorDex
 
-[简体中文](README.zh-CN.md) · Changelog: [CHANGELOG.md](CHANGELOG.md)
+**Pull-based, self-verifying Markdown Memory Vault for AI coding agents**
+*(Agent Skill + stdio MCP Server + Lifecycle Hooks · Zero external npm dependencies)*
+
+[简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
 ![release](https://img.shields.io/github/v/tag/ylx9000/anchordex?label=release&style=flat-square)
 ![CI](https://img.shields.io/github/actions/workflow/status/ylx9000/anchordex/ci.yml?branch=main&label=CI&style=flat-square)
@@ -18,14 +21,87 @@
 
 </div>
 
-A pull-based, self-verifying Markdown Memory Vault for AI coding agents — built on Node.js with zero external npm dependencies.
-
-AnchorDex keeps permanent system prompts (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) lean by storing durable engineering knowledge as scoped Markdown cards in `~/.memory-vault`. Agents retrieve only cards that match the active task, verify file and line anchors against disk before indexing, preserve immutable revision history, and share the same local knowledge store across **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, and **DSH**.
+AnchorDex keeps permanent system prompts (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) lean by storing durable engineering knowledge as scoped Markdown cards in `~/.memory-vault`. Agents retrieve only cards matching the active task, verify referenced file paths and `file:line` anchors against disk before indexing, preserve immutable correction history, and share one local knowledge store across **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, and **DSH**.
 
 > [!NOTE]
-> All storage, indexing, search, anchor verification, and atomic file operations run locally on plain Markdown files inside `~/.memory-vault` (or `$MEMORY_VAULT_DIR`) without external databases or network services.
+> 100% local plain Markdown inside `~/.memory-vault` (or `$MEMORY_VAULT_DIR`) — no vector database, no cloud sync, no external npm packages.
 
-## Core Mechanisms
+## Quick Start
+
+Requires **Node.js >= 20** (no `npm install` needed; **Node.js >= 22.15.0** is optional for `.zst`/`.zstd` log decompression in `memory_harvest`).
+
+**Option A — Auto-detect & install Skill + MCP + Hooks (recommended):**
+
+```bash
+git clone https://github.com/ylx9000/anchordex.git
+cd anchordex
+node scripts/install.mjs --target auto   # installs only for clients already on your machine
+node scripts/install.mjs --status        # verify vault alignment across clients
+```
+
+**Option B — Agent Skills CLI (`npx skills`) or npm CLI (`npx anchordex`):**
+
+```bash
+npx skills add ylx9000/anchordex         # standalone Agent Skill + CLI scripts
+npx -y anchordex install --target auto   # full installer via npm once published
+npx -y anchordex mcp                     # direct stdio MCP server entrypoint
+```
+
+## Why AnchorDex?
+
+| Pain point with flat prompt memory | How AnchorDex solves it |
+| --- | --- |
+| `CLAUDE.md` / `AGENTS.md` grows every week and wastes context on unrelated tasks | `00-System/INDEX.md` + `PreInvocation` hook injects only `0–3` matching cards and stays silent (`{}`) on unrelated prompts |
+| Agents write stale paths, wrong line numbers, or unverified guesses into memory | `memory-verify.mjs` checks files, `file:line` anchors, and `superseded_by` links on disk; failing writes return `isError: true` and block index updates |
+| Fixing a wrong note overwrites context or breaks knowledge shared across tools | `memory_correct` prepends dated `CORRECTION` blocks above preserved history; one `~/.memory-vault` serves 5 clients via `writeFileAtomic()` |
+
+### What a Scoped Memory Card Looks Like
+
+```markdown
+---
+kind: mistake
+title: PowerShell 5.1 misreads UTF-8 .ps1 scripts without BOM
+tags: [powershell, ps1, encoding, bom, utf8]
+status: approved
+created: 2026-11-28
+updated: 2026-11-28
+applies_when: Running .ps1 scripts containing non-ASCII characters in Windows PowerShell 5.1
+not_when: Running pure ASCII scripts or PowerShell 7+ (pwsh) only
+---
+
+# Symptom
+A valid `.ps1` file fails in `powershell.exe` 5.1 with syntax errors or silently corrupts non-ASCII strings.
+```
+
+Because `applies_when` and `not_when` are explicit, AnchorDex retrieves this card when you debug PowerShell 5.1 encoding—and **abstains** when you are working in `pwsh` or unrelated Python/Node code.
+
+## Supported Frameworks
+
+| Client | Install Path (`install.mjs`) | Supported Layers | MCP & Hooks Registration | Vault Alignment |
+| --- | --- | --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + plugin `hooks.json` (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json` (`mcpServers.memory_vault`) + `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml` (`[mcp_servers.memory_vault]`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json` (`mcpServers.memory_vault`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | Native Skill / CLI tools | `plugin-config.json` |
+
+> [!NOTE]
+> Antigravity discovers plugin-scoped `hooks.json` directly under `~/.gemini/config/plugins/memory-vault/hooks.json`. Codex CLI, Cursor, and DSH do not auto-register lifecycle hooks via `install.mjs`; pass `--no-hooks` to skip modifying `~/.claude/settings.json` or plugin `hooks.json`.
+
+## Architecture
+
+```text
+User Prompt  ─▶ PreInvocation Hook (autoRecall gate + cache) ─▶ Injects 0–3 scoped cards, or abstains
+Agent Turn   ─▶ MCP Server (stdio JSON-RPC 2.0) or CLI fallback resolved from SKILL_DIR
+Direct Edit  ─▶ PostToolUse Hook (strip UTF-8 BOM + stage touched path)
+Turn End     ─▶ Stop Hook (checks PostToolUse + [git-delta]; rebuilds index & commits baseline on 0 FAIL)
+Shared Store ─▶ ~/.memory-vault/ (atomic rename via writeFileAtomic + per-vault SHA-1 cache)
+```
+
+All card writes, index rebuilds, corrections, and installer config updates use `writeFileAtomic()` (same-directory temporary file + `renameSync` with transient lock retry) for safe concurrent access across clients.
+
+<details>
+<summary>Core Mechanisms (Index, Abstention, Anchor Guards, Bi-Temporal History)</summary>
 
 ### 1. Compact Index & On-Demand Retrieval
 
@@ -50,49 +126,10 @@ AnchorDex keeps permanent system prompts (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
 - **Non-Destructive Revisions (`memory_correct`)**: Prepends a dated `CORRECTION` block above preserved original text, or retires replaced entries via `--supersede <new-card>` (`status: superseded`).
 - **Bi-Temporal States**: Supports `approved`, `draft`, `pending`, `archived` (searchable and exempt from 30-day environment staleness warnings), `superseded`, and `reverted`.
 
-## Architecture
+</details>
 
-```text
-User Prompt  ─▶ PreInvocation Hook (autoRecall gate + cache) ─▶ Injects 0–3 scoped cards, or abstains
-Agent Turn   ─▶ MCP Server (stdio JSON-RPC 2.0) or CLI fallback resolved from SKILL_DIR
-Direct Edit  ─▶ PostToolUse Hook (strip UTF-8 BOM + stage touched path)
-Turn End     ─▶ Stop Hook (checks PostToolUse + [git-delta]; rebuilds index & commits baseline on 0 FAIL)
-Shared Store ─▶ ~/.memory-vault/ (atomic rename via writeFileAtomic + per-vault SHA-1 cache)
-```
-
-### Supported Frameworks
-
-| Client | Install Path (`install.mjs`) | Supported Layers | MCP & Hooks Registration | Vault Alignment |
-| --- | --- | --- | --- | --- |
-| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + plugin `hooks.json` (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json` (`mcpServers.memory_vault`) + `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml` (`[mcp_servers.memory_vault]`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json` (`mcpServers.memory_vault`) | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | Native Skill / CLI tools | `plugin-config.json` |
-
-> [!NOTE]
-> Antigravity discovers plugin-scoped `hooks.json` directly under `~/.gemini/config/plugins/memory-vault/hooks.json`. Codex CLI, Cursor, and DSH do not auto-register lifecycle hooks via `install.mjs`; pass `--no-hooks` to skip modifying `~/.claude/settings.json` or plugin `hooks.json`.
-
-All card writes, index rebuilds, corrections, and installer config updates use `writeFileAtomic()` (same-directory temporary file + `renameSync` with transient lock retry) for safe concurrent access across clients.
-
-## Installation
-
-Requires **Node.js >= 20** (no `npm install` needed; **Node.js >= 22.15.0** is optional if you want `memory_harvest` to decompress `.zst`/`.zstd` session logs via built-in `zlib.zstdDecompressSync`).
-
-### Auto-Detect Installed Clients
-
-```bash
-git clone https://github.com/ylx9000/anchordex.git
-cd anchordex
-
-# Install only into frameworks already present on this machine
-node scripts/install.mjs --target auto
-
-# Read-only status check: vault counts, MCP registration, and path alignment
-node scripts/install.mjs --status
-```
-
-### Target-Specific & Custom Vault Options
+<details>
+<summary>Target-Specific Installer Options & Uninstall</summary>
 
 ```bash
 node scripts/install.mjs --target antigravity
@@ -112,13 +149,7 @@ node scripts/install.mjs --target skill --skill-dir ~/.agents/skills/memory-vaul
 node scripts/install.mjs --uninstall --target auto
 ```
 
-### Agent Skills CLI (`npx skills`)
-
-```bash
-npx skills add ylx9000/anchordex
-```
-
-`npx skills add` installs the standalone Agent Skill and CLI fallback scripts (initializing `~/.memory-vault/` automatically on first use). Run `node scripts/install.mjs --target auto` if you also want automatic MCP server registration (`Claude Code`, `Codex CLI`, `Cursor`) and Antigravity lifecycle hooks (`PreInvocation`, `PostToolUse`, `Stop`).
+</details>
 
 ## Customization & Session Harvesting
 

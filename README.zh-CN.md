@@ -7,7 +7,10 @@
 
 # AnchorDex
 
-[English](README.md) · 更新日志见 [CHANGELOG.md](CHANGELOG.md)
+**面向编程 Agent 的按需调阅、自校验 Markdown 长期记忆库**
+*（Agent Skill + stdio MCP Server + 生命周期 Hooks · 零外部 npm 依赖）*
+
+[English](README.md) · [更新日志](CHANGELOG.md)
 
 ![release](https://img.shields.io/github/v/tag/ylx9000/anchordex?label=release&style=flat-square)
 ![CI](https://img.shields.io/github/actions/workflow/status/ylx9000/anchordex/ci.yml?branch=main&label=CI&style=flat-square)
@@ -18,14 +21,87 @@
 
 </div>
 
-面向编程 Agent 的按需调阅、自校验 Markdown 长期记忆库，基于 Node.js 实现，零外部 npm 依赖。
-
 AnchorDex 将工程经验沉淀为 `~/.memory-vault` 中的作用域 Markdown 卡片，替代不断膨胀的常驻系统提示词（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`）。Agent 在需要时按条件检索取卡、入库前实测路径与行号锚点、就地保留不可变纠错记录，并支持在 **Antigravity**、**Claude Code**、**Codex CLI**、**Cursor** 与 **DSH** 之间共用同一份本地记忆库。
 
 > [!NOTE]
-> 所有索引、检索、实测与原子写入均在本地 `~/.memory-vault`（或 `$MEMORY_VAULT_DIR`）以纯 Markdown 文件完成，不依赖外部数据库或云端服务。
+> 所有索引、检索、实测与原子写入均在本地 `~/.memory-vault`（或 `$MEMORY_VAULT_DIR`）以纯 Markdown 文件完成，不依赖向量数据库、云端服务或外部 npm 包。
 
-## 核心机制
+## 快速上手
+
+运行环境：**Node.js >= 20**（无需 `npm install`；若需 `memory_harvest` 解压 `.zst`/`.zstd` 会话日志，建议 **Node.js >= 22.15.0**）。
+
+**方式 A — 自动探测本机客户端并安装 Skill + MCP + Hooks（推荐）：**
+
+```bash
+git clone https://github.com/ylx9000/anchordex.git
+cd anchordex
+node scripts/install.mjs --target auto   # 仅向本机已存在的客户端写入，不建空目录
+node scripts/install.mjs --status        # 只读检查各端安装状态与 Vault 路径对齐
+```
+
+**方式 B — Agent Skills CLI（`npx skills`）与 npm CLI（`npx anchordex`）：**
+
+```bash
+npx skills add ylx9000/anchordex         # 安装独立 Agent Skill 与 CLI 脚本
+npx -y anchordex install --target auto   # 发布至 npm 后可直接免克隆安装
+npx -y anchordex mcp                     # 直接作为 stdio MCP Server 启动
+```
+
+## 为什么做 AnchorDex？
+
+| 传统平面提示词记忆的痛点 | AnchorDex 的解法 |
+| --- | --- |
+| `CLAUDE.md` / `AGENTS.md` 越写越长，无关任务也白烧上下文 | 通过 `00-System/INDEX.md` 与 `PreInvocation` 弃权门槛，仅注入 `0–3` 张匹配卡；无关提问静默返回 `{}` |
+| AI 容易把过时路径、错误行号或未实测猜测写进记忆并反复误导后续会话 | `memory-verify.mjs` 对照磁盘校验路径、`file:line` 与 `superseded_by`；不通过则 MCP 返回 `isError: true` 并拦截建索引 |
+| 修改旧结论会覆盖上下文，且多个 AI 客户端记忆互相割裂 | `memory_correct` 在顶部追加带日期 `CORRECTION` 块并保留原文；5 个客户端通过 `writeFileAtomic()` 共用同一 `~/.memory-vault` |
+
+### 作用域卡片示例
+
+```markdown
+---
+kind: mistake
+title: PowerShell 5.1 misreads UTF-8 .ps1 scripts without BOM
+tags: [powershell, ps1, encoding, bom, utf8]
+status: approved
+created: 2026-11-28
+updated: 2026-11-28
+applies_when: Running .ps1 scripts containing non-ASCII characters in Windows PowerShell 5.1
+not_when: Running pure ASCII scripts or PowerShell 7+ (pwsh) only
+---
+
+# Symptom
+A valid `.ps1` file fails in `powershell.exe` 5.1 with syntax errors or silently corrupts non-ASCII strings.
+```
+
+由于 `applies_when` 与 `not_when` 边界清晰，当你排查 PowerShell 5.1 编码问题时它会被精准召回；当你只是写 `pwsh` 或 Python/Node 代码时则会主动弃权。
+
+## 支持框架
+
+| 客户端 | 安装路径（`install.mjs`） | 支持层级 | MCP 与 Hooks 注册方式 | Vault 路径对齐方式 |
+| --- | --- | --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + 插件内 `hooks.json`（`SessionStart`、`PreInvocation`、`PostToolUse`、`Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json`（`mcpServers.memory_vault`）+ `~/.claude/settings.json`（`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml`（`[mcp_servers.memory_vault]`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json`（`mcpServers.memory_vault`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
+| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | 原生 Skill / CLI 工具 | `plugin-config.json` |
+
+> [!NOTE]
+> Antigravity 原生读取插件目录下的 `~/.gemini/config/plugins/memory-vault/hooks.json`。Codex CLI、Cursor 与 DSH 当前仅安装 Skill + MCP/CLI 层，不自动挂载 Hooks；如需跳过注册 `~/.claude/settings.json` 或 `hooks.json`，可附加 `--no-hooks`。
+
+## 架构与数据流
+
+```text
+用户提问  ─▶ PreInvocation Hook（autoRecall 弃权门槛 + 缓存）─▶ 按需注入 0–3 张卡，无关则静默
+AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CLI 回退
+直接编辑  ─▶ PostToolUse Hook（剥离 UTF-8 BOM + 登记改动路径）
+回合结束  ─▶ Stop Hook（核对 PostToolUse + [git-delta]；仅 0 FAIL 时刷新索引并推进基线）
+本地真相  ─▶ ~/.memory-vault/（writeFileAtomic 原子替换 + 按 Vault 路径哈希隔离缓存）
+```
+
+所有卡片写入、索引重建、纠错修订与配置文件更新均通过 `writeFileAtomic()` 完成（同目录唯一临时文件 + `renameSync` 及文件锁退避重试），确保多端并发访问时不产生半截文件。
+
+<details>
+<summary>核心机制详解（轻量索引、弃权门槛、锚点门禁、双时态历史）</summary>
 
 ### 1. 轻量索引与按需检索
 
@@ -50,49 +126,10 @@ AnchorDex 将工程经验沉淀为 `~/.memory-vault` 中的作用域 Markdown �
 - **追加式更正（`memory_correct`）**：事实更新时在正文顶部追加带日期 `CORRECTION` 块并保留原文；替代旧卡使用 `--supersede <new-card>`（`status: superseded`）。
 - **双时态状态**：支持 `approved`、`draft`、`pending`、`archived`（保留检索并豁免 30 天环境陈旧告警）、`superseded` 与 `reverted`。
 
-## 架构与多端共享
+</details>
 
-```text
-用户提问  ─▶ PreInvocation Hook（autoRecall 弃权门槛 + 缓存）─▶ 按需注入 0–3 张卡，无关则静默
-AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CLI 回退
-直接编辑  ─▶ PostToolUse Hook（剥离 UTF-8 BOM + 登记改动路径）
-回合结束  ─▶ Stop Hook（核对 PostToolUse + [git-delta]；仅 0 FAIL 时刷新索引并推进基线）
-本地真相  ─▶ ~/.memory-vault/（writeFileAtomic 原子替换 + 按 Vault 路径哈希隔离缓存）
-```
-
-### 支持框架
-
-| 客户端 | 安装路径（`install.mjs`） | 支持层级 | MCP 与 Hooks 注册方式 | Vault 路径对齐方式 |
-| --- | --- | --- | --- | --- |
-| **Antigravity** | `~/.gemini/config/plugins/memory-vault` | Skill + MCP + 4 Hooks | `mcp_config.json` + 插件内 `hooks.json`（`SessionStart`、`PreInvocation`、`PostToolUse`、`Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Claude Code** | `~/.claude/skills/memory-vault` | Skill + MCP + 4 Hooks | `~/.claude.json`（`mcpServers.memory_vault`）+ `~/.claude/settings.json`（`SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Codex CLI** | `~/.codex/skills/memory-vault` | Skill + MCP | `~/.codex/config.toml`（`[mcp_servers.memory_vault]`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **Cursor** | `~/.cursor/skills/memory-vault` | Skill + MCP | `~/.cursor/mcp.json`（`mcpServers.memory_vault`） | `MEMORY_VAULT_DIR` + `plugin-config.json` |
-| **DSH** | `~/.dsh/skills/memory-vault` | Skill + CLI | 原生 Skill / CLI 工具 | `plugin-config.json` |
-
-> [!NOTE]
-> Antigravity 原生读取插件目录下的 `~/.gemini/config/plugins/memory-vault/hooks.json`。Codex CLI、Cursor 与 DSH 当前仅安装 Skill + MCP/CLI 层，不自动挂载 Hooks；如需跳过注册 `~/.claude/settings.json` 或 `hooks.json`，可附加 `--no-hooks`。
-
-所有卡片写入、索引重建、纠错修订与配置文件更新均通过 `writeFileAtomic()` 完成（同目录唯一临时文件 + `renameSync` 及文件锁退避重试），确保多端并发访问时不产生半截文件。
-
-## 安装与使用
-
-运行环境：**Node.js >= 20**（无需 `npm install`；若需 `memory_harvest` 解压 `.zst`/`.zstd` 格式会话日志，建议 **Node.js >= 22.15.0** 以启用内置 `zlib.zstdDecompressSync`）。
-
-### 自动探测已安装客户端
-
-```bash
-git clone https://github.com/ylx9000/anchordex.git
-cd anchordex
-
-# 仅向本机已存在的客户端配置目录安装，不为未安装工具建空目录
-node scripts/install.mjs --target auto
-
-# 只读检查：查看 Vault 卡数、各端 Skill/MCP 状态与路径是否一致
-node scripts/install.mjs --status
-```
-
-### 按端安装与自定义路径
+<details>
+<summary>按端安装、自定义 Vault 与安全卸载命令</summary>
 
 ```bash
 node scripts/install.mjs --target antigravity
@@ -112,13 +149,7 @@ node scripts/install.mjs --target skill --skill-dir ~/.agents/skills/memory-vaul
 node scripts/install.mjs --uninstall --target auto
 ```
 
-### Agent Skills CLI 安装
-
-```bash
-npx skills add ylx9000/anchordex
-```
-
-`npx skills add` 仅安装独立 Agent Skill 与 CLI 回退脚本（首次使用时自动初始化 `~/.memory-vault/`）；如需为 Claude Code / Codex / Cursor 自动注册 MCP Server 或启用 Antigravity 生命周期 Hooks（`PreInvocation` / `PostToolUse` / `Stop`），请运行 `node scripts/install.mjs --target auto`。
+</details>
 
 ## 自定义扩展与会话收割
 

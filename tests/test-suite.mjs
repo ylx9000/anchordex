@@ -1169,6 +1169,22 @@ async function main() {
     assert.equal(settingsAfterUninst.hooks.UserPromptSubmit, undefined, 'AnchorDex UserPromptSubmit removed');
     assert.equal(settingsAfterUninst.hooks.Stop, undefined, 'AnchorDex Stop removed');
 
+    // Verify unified CLI dispatcher (npx anchordex) and package.json bin targets
+    const pkgMeta = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    assert.ok(pkgMeta.bin && pkgMeta.bin.anchordex, 'package.json defines primary anchordex bin for npx');
+    for (const [binName, relTarget] of Object.entries(pkgMeta.bin)) {
+      const binAbs = path.join(REPO_ROOT, relTarget);
+      assert.ok(fs.existsSync(binAbs), `bin target ${binName} exists: ${relTarget}`);
+    }
+    const cliHelp = runScript('scripts/cli.mjs', ['--help']);
+    assert.ok(cliHelp.includes('npx anchordex install'), 'cli --help prints npx anchordex usage');
+    const cliVer = runScript('scripts/cli.mjs', ['--version']).trim();
+    assert.equal(cliVer, pkgMeta.version, 'cli --version matches package.json version');
+    const cliStatus = execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'cli.mjs'), 'status'], {
+      cwd: REPO_ROOT, env: claudeHooksEnv, encoding: 'utf8', windowsHide: true,
+    });
+    assert.ok(cliStatus.includes('AnchorDex Status'), 'cli status dispatches to install.mjs --status');
+
     console.log('ALL TEST SUITE CHECKS PASSED ✓');
   } finally {
     // Clean up plugin .state files written during test if any, plus TMP_ROOT
