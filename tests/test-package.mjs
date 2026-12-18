@@ -33,6 +33,10 @@ try {
   assert.ok(fs.existsSync(path.join(vault, '.gitignore')));
   const hit = JSON.parse(run('search', 'PowerShell 5.1 ps1 BOM encoding', '--json')).results[0];
   assert.equal(hit.rel, '08-Mistakes/example-bom-encoding-trap.md');
+  const capture = JSON.parse(run('remember', 'Use pnpm for dependencies', '--project', 'demo/repo', '--approve', '--json'));
+  assert.equal(capture.action, 'created');
+  assert.equal(JSON.parse(run('read', '--project', 'demo/repo', '--query', '这个项目用哪个包管理器？', '--json')).content,
+    'Use pnpm for dependencies');
   const request = { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
     protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'pack-test', version: '1' },
   } };

@@ -2,37 +2,27 @@
 // memory-mcp-server.mjs — Zero-dependency stdio JSON-RPC 2.0 MCP Server for Memory Vault
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile as execFileCb } from 'node:child_process';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import {
   VAULT,
-  BACKUP_ROOT,
-  parseCard,
-  auditCard,
   scanVault,
-  isVaultCard,
-  writeFileAtomic,
   safeResolveRel,
-  localDay,
   parseIntParam,
 } from './memory-lib.mjs';
-import { verifyCandidate } from './memory-verify.mjs';
-import { withVaultLock } from './vault-lock.mjs';
+import { handleRead } from './memory-read.mjs';
+import { handleWrite } from './memory-write.mjs';
+import { remember, REMEMBER_KINDS } from './memory-remember.mjs';
+import { runTool } from './run-tool.mjs';
 import { searchMemory } from './memory-search.mjs';
 
-const execFile = promisify(execFileCb);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SUPPORTED_PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
-let PKG_VERSION = '1.1.0';
+let PKG_VERSION = '1.2.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'package.json'), 'utf8'));
   if (pkg?.version) PKG_VERSION = String(pkg.version);
 } catch {}
-const VALID_KINDS = new Set(['env', 'mistake', 'tool', 'project', 'knowledge', 'relation', 'note', 'system', 'prompt']);
-const ALLOWED_TOP_DIRS = new Set(['00-System', '02-Projects', '03-Knowledge', '05-Prompts', '07-Tools', '08-Mistakes', '10-Env', '20-Relation']);
-
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 const sendResult = (id, result) => send({ jsonrpc: '2.0', id, result });
 const sendError = (id, code, message, data) => {
@@ -43,36 +33,8 @@ const sendError = (id, code, message, data) => {
 
 const stripBom = (s) => String(s).replace(/^\uFEFF/, '');
 
-async function runTool(scriptName, args = []) {
-  const scriptPath = path.join(HERE, scriptName);
-  try {
-    const { stdout, stderr } = await execFile(process.execPath, [scriptPath, ...args], {
-      encoding: 'utf8',
-      maxBuffer: 12 * 1024 * 1024,
-      windowsHide: true,
-      timeout: 30000,
-    });
-    return { exitCode: 0, stdout: stdout || '', stderr: stderr || '' };
-  } catch (e) {
-    return {
-      exitCode: typeof e.code === 'number' ? e.code : 1,
-      stdout: e.stdout ? String(e.stdout) : '',
-      stderr: e.stderr ? String(e.stderr) : (e.message || String(e)),
-    };
-  }
-}
-
 function tryJson(text) {
   try { return JSON.parse(String(text || '').trim()); } catch { return null; }
-}
-
-function yamlScalar(v) {
-  const s = String(v ?? '').replace(/\r?\n/g, ' ').trim();
-  if (!s) return '""';
-  if (/[:#\[\]{},&*!|>'"%@`]|^\s|\s$/.test(s)) {
-    return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-  }
-  return s;
 }
 
 function summarizeAudit() {
@@ -175,169 +137,12 @@ async function handleIndex(args) {
 async function handleSearch(args) {
   return searchMemory({
     query: args?.query,
+    project: args.project,
     kind: args?.kind,
     tag: args?.tag,
     includeRetired: Boolean(args?.include_retired),
     limit: args?.limit,
   });
-}
-
-async function handleRead(args) {
-  const { norm, abs } = safeResolveRel(args?.rel);
-  if (!fs.existsSync(abs)) throw new Error('Card not found: ' + norm);
-  const raw = fs.readFileSync(abs, 'utf8');
-  const hasBom = raw.charCodeAt(0) === 0xFEFF;
-  const content = stripBom(raw);
-  const st = fs.statSync(abs);
-  const meta = isVaultCard(norm) ? auditCard(norm, content, st.mtimeMs, { vault: VAULT }) : null;
-  return {
-    rel: norm,
-    abs,
-    hasBom,
-    bytes: Buffer.byteLength(content, 'utf8'),
-    meta: meta ? {
-      title: meta.title,
-      status: meta.status,
-      tier: meta.tier,
-      tags: meta.tags,
-      applies_when: meta.appliesWhen || undefined,
-      not_when: meta.notWhen || undefined,
-      verified_at: meta.verifiedAt || undefined,
-      evidence: meta.evidence || undefined,
-      superseded_by: meta.supersededBy || undefined,
-      superseded_at: meta.supersededAt || undefined,
-      flags: meta.flags,
-    } : undefined,
-    notice: meta?.status === 'superseded'
-      ? `This card is superseded. Read replacement instead: ${meta.supersededBy || '(unspecified)'}`
-      : (meta?.status === 'reverted'
-        ? 'This card is reverted.'
-        : (meta && meta.tier < 3
-          ? `Credibility ★${meta.tier} (${(meta.flags || []).filter((f) => f.sev !== 'info').map((f) => f.code).join('+') || 'needs review'}). Re-verify anchors before citing.`
-          : undefined)),
-    content,
-  };
-}
-
-function commitWrite(args) {
-  const { norm, abs } = safeResolveRel(args?.rel);
-  const topDir = norm.split('/')[0];
-  if (!norm.endsWith('.md') || !ALLOWED_TOP_DIRS.has(topDir)) {
-    throw new Error('Card path must be inside a category directory and end with .md: ' + norm);
-  }
-  if (!isVaultCard(norm)) {
-    throw new Error('Cannot overwrite index/daily/noise artifact via memory_write: ' + norm);
-  }
-  const kind = String(args?.kind || '').trim().toLowerCase();
-  if (!VALID_KINDS.has(kind)) throw new Error('Invalid kind; allowed: ' + [...VALID_KINDS].join(', '));
-  const title = String(args?.title || '').trim();
-  const appliesWhen = String(args?.applies_when || '').trim();
-  const tags = Array.isArray(args?.tags) ? args.tags.map((t) => String(t).trim()).filter(Boolean) : [];
-  const body = stripBom(String(args?.body || '')).replace(/\r\n/g, '\n').trim();
-  if (!title || !appliesWhen || tags.length === 0 || !body) {
-    throw new Error('title, tags[], applies_when, and body must all be non-empty');
-  }
-  if (appliesWhen.length < 4 || /^(?:todo|none|null|n\/a|待补充|无)$/i.test(appliesWhen)) {
-    throw new Error('applies_when must specify a concrete applicability condition');
-  }
-  if (/^---\r?\n/.test(body)) {
-    throw new Error('body must not include YAML frontmatter (generated automatically)');
-  }
-
-  const existed = fs.existsSync(abs);
-  if (existed && args?.overwrite !== true) {
-    throw new Error(`Card already exists (${norm}). Use memory_correct or pass overwrite: true.`);
-  }
-
-  let created = localDay();
-  let backupPath;
-  if (existed) {
-    const oldText = fs.readFileSync(abs, 'utf8');
-    const oldFm = parseCard(oldText).fm;
-    const rawCreated = oldFm?.created ? String(oldFm.created).trim().slice(0, 10) : '';
-    if (/^\d{4}-\d{2}-\d{2}$/.test(rawCreated)) created = rawCreated;
-  }
-
-  const today = localDay();
-  const status = ['approved', 'draft', 'pending', 'archived'].includes(args?.status) ? args.status : 'approved';
-  const rawVerifiedAt = String(args?.verified_at ?? '').trim();
-  let verifiedAt = '';
-  let verifiedAtIgnoredDraft = false;
-  if (rawVerifiedAt) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawVerifiedAt)) {
-      throw new Error('verified_at must be a valid YYYY-MM-DD date');
-    }
-    const [vy, vm, vd] = rawVerifiedAt.split('-').map(Number);
-    const dt = new Date(Date.UTC(vy, vm - 1, vd));
-    if (dt.getUTCFullYear() !== vy || dt.getUTCMonth() !== vm - 1 || dt.getUTCDate() !== vd) {
-      throw new Error('verified_at is not a valid calendar date: ' + rawVerifiedAt);
-    }
-    if (status !== 'draft') verifiedAt = rawVerifiedAt;
-    else verifiedAtIgnoredDraft = true;
-  }
-
-  const fmLines = [
-    '---',
-    `kind: ${kind}`,
-    `title: ${yamlScalar(title)}`,
-    `tags: [${tags.map((t) => yamlScalar(t)).join(', ')}]`,
-    `status: ${status}`,
-    `created: ${created}`,
-    `updated: ${today}`,
-    `applies_when: ${yamlScalar(appliesWhen)}`,
-  ];
-  if (args?.not_when) fmLines.push(`not_when: ${yamlScalar(args.not_when)}`);
-  if (verifiedAt) fmLines.push(`verified_at: ${verifiedAt}`);
-  if (args?.evidence) fmLines.push(`evidence: ${yamlScalar(args.evidence)}`);
-  fmLines.push('---');
-
-  const fullText = fmLines.join('\n') + '\n\n' + body + '\n';
-  const verifyReport = args.auto_verify === false ? null : verifyCandidate(norm, fullText);
-  const verifyFailCount = verifyReport?.fail.length || 0;
-  const verifyPassed = verifyReport ? verifyFailCount === 0 : null;
-  if (verifyPassed !== false) {
-    if (existed) {
-      fs.mkdirSync(BACKUP_ROOT, { recursive: true });
-      const bDir = fs.mkdtempSync(path.join(BACKUP_ROOT, 'mcp-write-' + created + '-'));
-      backupPath = path.join(bDir, path.basename(abs));
-      fs.copyFileSync(abs, backupPath);
-    }
-    writeFileAtomic(abs, fullText);
-  }
-  return { norm, abs, existed, backupPath, verifyReport, verifyPassed, verifyFailCount, verifiedAtIgnoredDraft };
-}
-
-async function handleWrite(args) {
-  const { norm, abs, existed, backupPath, verifyReport, verifyPassed, verifyFailCount, verifiedAtIgnoredDraft } =
-    withVaultLock(() => commitWrite(args));
-  let indexOut = null;
-  if (args?.auto_index !== false) {
-    if (verifyPassed === false) {
-      indexOut = { skipped: true, reason: 'memory-verify failed; skipped INDEX.md and cache rebuild' };
-    } else {
-      const iRes = await runTool('memory-index.mjs', ['--write']);
-      indexOut = { exitCode: iRes.exitCode, output: (iRes.stdout + ' ' + iRes.stderr).trim() };
-    }
-  }
-
-  const out = {
-    ok: verifyPassed !== false && !indexOut?.exitCode,
-    rel: norm,
-    abs,
-    committed: verifyPassed !== false,
-    overwrote: existed && verifyPassed !== false,
-    backupPath,
-    verifyPassed,
-    verify: verifyReport,
-    index: indexOut,
-  };
-  if (indexOut?.exitCode) out.error = 'Card committed but indexing failed. Retry memory_index rebuild.';
-  if (verifiedAtIgnoredDraft) out.note = 'status=draft omits verified_at automatically.';
-  if (verifyPassed === false) {
-    out.error = `${verifyFailCount} memory-verify FAIL(s); index rebuild skipped. No changes committed. Correct the input and retry.`;
-    out.warning = out.error;
-  }
-  return out;
 }
 
 async function handleCorrect(args) {
@@ -403,6 +208,7 @@ const TOOL_HANDLERS = Object.assign(Object.create(null), {
   memory_search: handleSearch,
   memory_read: handleRead,
   memory_write: handleWrite,
+  memory_remember: remember,
   memory_correct: handleCorrect,
   memory_verify: handleVerify,
   memory_harvest: handleHarvest,
@@ -430,6 +236,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string' },
+        project: { type: 'string', description: 'Exact project identifier. Global cards remain visible.' },
         kind: { type: 'string' },
         tag: { type: 'string' },
         include_retired: { type: 'boolean' },
@@ -440,12 +247,31 @@ const TOOLS = [
   },
   {
     name: 'memory_read',
-    description: 'Read full Markdown content and parsed credibility metadata of a vault card.',
+    description: 'Provide exactly one of rel (default full) or query (default summary). Ambiguity returns choices. Levels 0 metadata, 1 conclusion, 2 details, 3 full.',
     annotations: { title: 'Read Memory Card', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
-      properties: { rel: { type: 'string' } },
-      required: ['rel'],
+      properties: {
+        rel: { type: 'string' }, query: { type: 'string' }, project: { type: 'string' },
+        level: { type: 'integer', minimum: 0, maximum: 3 },
+        max_chars: { type: 'integer', minimum: 1, maximum: 1000000 },
+      },
+    },
+  },
+  {
+    name: 'memory_remember',
+    description: 'Capture one fact. Defaults to draft. Use approve only for confirmed facts with a project or explicit applies_when. Review similar cards before allowing a distinct one.',
+    annotations: { title: 'Remember a Fact', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' }, kind: { type: 'string', enum: REMEMBER_KINDS },
+        project: { type: 'string', description: 'Stable project ID such as owner/repo. Required for project-specific rules.' },
+        title: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } },
+        applies_when: { type: 'string' }, not_when: { type: 'string' },
+        approve: { type: 'boolean' }, dry_run: { type: 'boolean' }, allow_similar: { type: 'boolean' },
+      },
+      required: ['text'],
     },
   },
   {
@@ -465,6 +291,7 @@ const TOOLS = [
         not_when: { type: 'string' },
         verified_at: { type: 'string', description: 'Optional YYYY-MM-DD date. Only pass after actual verification; omitted for draft/unverified cards.' },
         evidence: { type: 'string' },
+        project: { type: 'string' },
         overwrite: { type: 'boolean' },
         auto_verify: { type: 'boolean' },
         auto_index: { type: 'boolean' },
@@ -613,7 +440,7 @@ async function dispatch(req) {
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 let buf = '';
 let discardingOversized = false;
-const WRITE_TOOLS = new Set(['memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
+const WRITE_TOOLS = new Set(['memory_remember', 'memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
 const READ_TOOLS = new Set(['memory_search', 'memory_read']);
 
 function scheduleDispatch(msg) {

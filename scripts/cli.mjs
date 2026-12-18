@@ -36,6 +36,8 @@ Usage:
   npx anchordex install [--target auto|antigravity|claude|codex|cursor|dsh|all] [--vault <dir>]
   npx anchordex status
   npx anchordex mcp
+  npx anchordex remember "<text>" [--project ID] [--applies-when CONDITION] [--approve] [--dry-run]
+  npx anchordex read <card.md> | read --query "<query>" [--project ID] [--level 0..3]
   npx anchordex <search|verify|audit|correct|harvest|index> [options]
 
 Examples:
@@ -74,6 +76,9 @@ if (isMainModule(import.meta.url)) {
   if (first === '--version' || first === '-v') {
     console.log(readVersion());
     process.exit(0);
+  }
+  if (first === 'remember' || first === 'read') {
+    runScript('card-cli.mjs', argv);
   }
   if (first === 'status') {
     runScript('install.mjs', ['--status', ...argv.slice(1)]);

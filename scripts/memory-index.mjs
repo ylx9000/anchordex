@@ -96,11 +96,11 @@ function generate() {
     const st = fs.statSync(f);
     const dir = rel.indexOf('/') >= 0 ? rel.split('/')[0] : '(root)';
     const au = auditCard(rel, text, st.mtimeMs, { staleDays: STALE_DAYS, envDays: ENV_DAYS, vault: VAULT, parsed: pcard });
-    const desc = au.desc;
+    const desc = (fm?.project_id ? '[' + fm.project_id + '] ' : '') + au.desc;
     const updated = (fm && fm.updated) ? String(fm.updated).slice(0, 10) : localDay(st.mtime);
 
     rows.push({
-      dir, rel, base,
+      dir, rel, base, project: fm?.project_id,
       title: au.title,
       tags: au.tags,
       status: !fm ? '(no frontmatter)' : (fm.status ? String(fm.status) : '(no status)'),
@@ -143,7 +143,7 @@ function generate() {
 
   const routeText = ROUTE.map((r) => r[1]).join('\n');
   const autoRecent = activeRows
-    .filter((r) => !r.isArchived && r.tier === 3 && r.status === 'approved' && r.appliesWhen && r.dir !== '00-System' && !routeText.includes(r.rel))
+    .filter((r) => !r.project && !r.isArchived && r.tier === 3 && r.status === 'approved' && r.appliesWhen && r.dir !== '00-System' && !routeText.includes(r.rel))
     .sort((a, b) => b.updated.localeCompare(a.updated))
     .slice(0, 8);
   if (autoRecent.length) {
@@ -247,7 +247,7 @@ function generate() {
       }
     }
     const cacheObj = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       generatedAt: localStamp(),
       vault: VAULT,
       cardCount: cacheCards.length,

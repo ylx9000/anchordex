@@ -41,12 +41,12 @@ async function main() {
   const preFile = path.join(STATE_DIR, `pre-${convId}.json`);
   let version = 0;
   try { version = fs.statSync(path.join(VAULT, '00-System', 'INDEX.md')).mtimeMs; } catch {}
-  const hash = crypto.createHash('sha1').update(JSON.stringify([VAULT, version, prompt])).digest('hex').slice(0, 16);
+  const hash = crypto.createHash('sha1').update(JSON.stringify([VAULT, version, process.env.MEMORY_VAULT_PROJECT, prompt])).digest('hex').slice(0, 16);
   try {
     const prev = JSON.parse(fs.readFileSync(preFile, 'utf8'));
     if (prev && prev.hash === hash && Date.now() - prev.at < 60000) return outEmpty();
   } catch {}
-  const res = searchVaultCards({ query: prompt, limit: 3 });
+  const res = searchVaultCards({ query: prompt, limit: 30 });
   const strong = (res.results || []).filter((r) => r.autoRecall === true).slice(0, 3);
   if (!strong.length) return outEmpty();
 
@@ -55,7 +55,8 @@ async function main() {
   for (const r of strong) {
     const star = '★'.repeat(r.tier || 3);
     const aw = r.applies_when ? ` (applies_when: ${r.applies_when.slice(0, 70)})` : '';
-    lines.push(`- ${star} [${r.status}, ${r.verified_at || 'unverified'}] \`${r.rel}\`: ${r.title.slice(0, 60)}${aw}`);
+    const title = r.corrected ? 'Latest correction: ' + r.snippet.slice(0, 120) : r.title.slice(0, 60);
+    lines.push(`- ${star} [${r.status}, ${r.verified_at || 'unverified'}] \`${r.rel}\`: ${title}${aw}`);
   }
 
   const out = isClaude

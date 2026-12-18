@@ -188,7 +188,7 @@ async function main() {
       client.notify('notifications/initialized', {});
 
       const list = await client.request('tools/list');
-      assert.equal(list.tools.length, 7);
+      assert.equal(list.tools.length, 8);
 
       const idx = await client.callTool('memory_index', { action: 'read', include_audit: true });
       assert.ok(idx.content.includes('Memory Vault Index'));

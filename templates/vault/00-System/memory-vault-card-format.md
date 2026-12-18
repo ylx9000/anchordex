@@ -4,7 +4,7 @@ title: Memory Vault Card Format & Discipline
 tags: [memory-vault, format, frontmatter, applies_when, verification]
 status: approved
 created: 2026-11-28
-updated: 2026-11-28
+updated: 2026-12-18
 applies_when: Writing, verifying, correcting, archiving, or superseding cards in the Memory Vault
 ---
 
@@ -24,6 +24,7 @@ created: 2026-11-28
 updated: 2026-11-28
 applies_when: Concrete condition specifying when this card applies
 not_when: Optional boundary where this card does not apply
+project_id: demo/web     # Optional: omit for global cards, use the same ID for search and read
 verified_at: 2026-11-28  # Optional: ONLY set after real verification; omit for draft/deduced cards
 evidence: Reproducible command or file anchor
 ---

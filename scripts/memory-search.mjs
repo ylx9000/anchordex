@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // memory-search.mjs — Portable hybrid EN/CJK field-weighted IDF search engine with single-file cache and high-precision autoRecall gate
+import { requestedTopic } from './memory-topics.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   VAULT,
+  projectId,
   CACHE_FILE,
   auditCard,
   parseCard,
@@ -37,7 +39,15 @@ const BASE_WEAK_ASSOCIATIONS = {
   ps1: ['powershell', 'bom', 'encoding', '编码', '乱码'],
   encoding: ['bom', 'utf8', 'utf-8', 'gbk', '乱码'],
   '编码': ['bom', 'utf8', 'utf-8', '乱码', 'gbk'],
-  '乱码': ['bom', 'utf8', 'utf-8', '编码', 'gbk'],
+  '乱码': ['bom', 'utf8', 'utf-8', '编码', 'gbk', 'mojibake'],
+  '脚本': ['script', 'scripts', 'ps1'],
+  '中文': ['non-ascii', 'chinese'],
+  '卡住': ['timeout', 'locked', 'busy'],
+  '锁库': ['sqlite_busy', 'locked', 'wal'],
+  '超时': ['timeout'],
+  '依赖': ['dependencies', 'npm', 'pnpm', 'yarn'],
+  '装包': ['install', 'npm', 'pnpm', 'yarn'],
+  '包管理器': ['npm', 'pnpm', 'yarn', 'package manager'],
   '校验': ['verify', 'selftest', 'memory-verify'],
   verify: ['校验', 'selftest', 'memory-verify'],
   harvest: ['memory-harvest', '收割'],
@@ -47,6 +57,7 @@ const QUERY_STOP = new Set([
   '的', '了', '吗', '呢', '吧', '啊', '呀', '和', '与', '或', '在', '是', '有', '被', '把', '让', '给',
   '用', '为', '一个', '这个', '那个', '怎么', '如何', '为什么', '什么', '一下', '帮我', '请你', '可以', '关于',
   '请问', '看看', '检查', '现在', '已经', '还有', '还是', '不是', '没有', '问题', '情况', '一切',
+  '之前', '上次', '当时', '以前', '记得', '后来', '最后', '记不清', '来着', '帮忙', '搞定', '解决了',
   '详细', '复查', '排查', '处理', '解决', '办法', '原因', '这里', '这段', '修改', '写个', '写一', '怎么写', '怎么调',
   '比较', '适合', '区别', '之间', '怎样', '哪些', '哪个', '需要', '想要',
   'the', 'is', 'are', 'to', 'of', 'and', 'in', 'for', 'on', 'with', 'how', 'why', 'what', 'can', 'you', 'this', 'that',
@@ -59,11 +70,12 @@ const BASE_GENERIC_TERMS = [
   'sql', 'tcp', 'http', 'https', 'api', 'ui', 'ux', 'utf8', 'utf-8', 'bom', 'csv',
   'encoding', 'config', 'verify', 'deploy', 'summary', 'thought', 'thinking', 'plugin', 'docker',
   '编码', '乱码', '配置', '校验', '验证', '检测', '代理', '翻译', '插件', '部署',
-  '脚本', '环境变量', '工作区', '权限', '弹窗', '浏览器', '超时', '重构', '字体', '界面',
+  '中文', '脚本', '环境变量', '工作区', '权限', '弹窗', '浏览器', '超时', '重构', '字体', '界面',
   '没效果', '不生效', '没生效',
 ];
 
 const CORE_CJK_VOCAB = new Set([
+  '脚本', '中文', '卡住', '锁库', '依赖', '装包', '包管理器',
   '插件', '生效', '不生效', '没生效', '没效果', '部署', '覆盖',
   '记忆库', '记忆卡', '索引', '自证', '校验', '审计', '更正', '纠错', '替代', '归档', '收割', '假绿',
   '编码', '乱码', '环境变量', '工作区', '权限', '弹窗', '浏览器', '超时', '重构', '配置',
@@ -200,7 +212,7 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
     if (!seg || QUERY_STOP.has(seg)) return;
     if (CJK_ONLY_RE.test(seg) && seg.length >= 4) {
       const { found, leftovers } = extractCjkTerms(seg, vocab);
-      if (found.length > 0) {
+      if (found.length > 0 || (leftovers.length && leftovers[0] !== seg)) {
         for (const e of found) pushWord(e);
         for (const l of leftovers) pushWord(l);
         if (seg.length <= 5 && !found.includes(seg) && leftovers.length === 0) pushWord(seg);
@@ -246,8 +258,6 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
 }
 
 function buildSnippet({body, snippetBase}, terms) {
-  const correction = latestCorrection(body);
-  if (correction) return correction.slice(0, 180);
   for (const line of String(body || '').split('\n')) {
     const t = line.trim();
     if (!t || t === '---') continue;
@@ -261,7 +271,7 @@ function tryLoadCache() {
   try {
     const raw = fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, '');
     const cache = JSON.parse(raw);
-    if (!cache || cache.schemaVersion !== 2 || cache.generatedAt?.slice(0, 10) !== localDay(new Date(Date.now())) || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
+    if (!cache || cache.schemaVersion !== 3 || cache.generatedAt?.slice(0, 10) !== localDay(new Date(Date.now())) || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
     if (path.resolve(cache.vault || '') !== path.resolve(VAULT)) return null;
 
     const idxSt = fs.statSync(INDEX_PATH);
@@ -332,20 +342,76 @@ function scanVaultOnceForSearch(tax) {
   return { cards, tagFreq, fromCache: false };
 }
 
-export function searchVaultCards({ query = '', kind = '', tag = '', includeRetired = false, limit = 8 } = {}) {
+// Named version pairs prevent a number belonging to another product from satisfying scope.
+const PRODUCT_VERSION = /\b(powershell|pwsh|node(?:\.js)?|python|windows|ubuntu|react|vue|postgres(?:ql)?|java|mysql)[ \t]*v?(\d+(?:\.\d+){0,2})(\+)?(?![\d]|\.\d)/gi;
+function versions(text) {
+  return Array.from(text.matchAll(PRODUCT_VERSION), ([, product, value, plus]) => ({
+    product: product.toLowerCase().replace(/^pwsh$/, 'powershell').replace(/^node\.js$/, 'node').replace(/^postgresql$/, 'postgres'),
+    value, plus,
+  }));
+}
+function versionDecision(card, provided, query, symptomTerms, textHasTerm) {
+  if (!/\d/.test(card.appliesWhen || '') && !/\d/.test(card.notWhen || '')) return '';
+  const required = versions(card.appliesWhen || '');
+  if (/\bpure ascii\b/i.test(card.notWhen) && /(?:^|[^a-z-])ascii\b/i.test(query) && !/non[- ]?ascii/i.test(query)) return 'not_when';
+  const compatible = (rule, v) => {
+    if (rule.plus) return v.value.localeCompare(rule.value, 'en', { numeric: true }) >= 0;
+    return v.value === rule.value || v.value.startsWith(rule.value + '.');
+  };
+  if (versions(card.notWhen || '').some(rule =>
+    provided.some(v => v.product === rule.product && compatible(rule, v)))) return 'not_when';
+  for (const rule of required) {
+    const given = provided.filter(v => v.product === rule.product);
+    if (!given.length) return 'version_needed';
+    const allowed = required.filter(r => r.product === rule.product);
+    if (given.some(v => !allowed.some(r => compatible(r, v)))) {
+      if (given.every(v => allowed.some(r => r.value.startsWith(v.value + '.')))) return 'version_needed';
+      return 'version_mismatch';
+    }
+  }
+  // Matching only the host and its version does not identify a particular failure.
+  if (required.length && card.kind === 'mistake') {
+    const topic = [card.title, card.appliesWhen, ...card.tags].join(' ').toLowerCase();
+    if (!symptomTerms.some(w => textHasTerm(topic, w))) return 'symptom_needed';
+  }
+  return '';
+}
+
+export function searchVaultCards({ project, query = '', kind = '', tag = '', includeRetired = false, limit = 8 } = {}) {
+  const scope = projectId(project);
   const qStr = String(query || '').trim();
+  const suppliedVersions = versions(qStr);
+  const topic = scope && requestedTopic(qStr);
   const kindFilter = String(kind || '').trim().toLowerCase();
   const tagFilter = String(tag || '').trim().toLowerCase();
   const maxLimit = Math.max(1, Math.min(parseIntParam(limit, 8, { min: 1 }), 30));
 
   const tax = loadTaxonomy();
-  const { cards, tagFreq, fromCache } = tryLoadCache() || scanVaultOnceForSearch(tax);
+  const snapshot = tryLoadCache() || scanVaultOnceForSearch(tax);
+  const { fromCache } = snapshot;
+  const cards = snapshot.cards.filter(c => !c.project || c.project === scope);
+  let tagFreq = snapshot.tagFreq;
+  if (cards.length !== snapshot.cards.length) {
+    tagFreq = Object.create(null);
+    for (const c of cards) if (!c.isRetired) for (const tag of c.tags) {
+      const key = String(tag).trim().toLowerCase();
+      tagFreq[key] = (tagFreq[key] || 0) + 1;
+    }
+  }
   const activeCount = cards.filter((c) => !c.isRetired).length || 1;
 
   const tagVocab = buildTagVocab(tagFreq, activeCount);
 
   const { words, synonyms, weakTerms, bigrams } = expandSearchTerms(qStr, tagVocab, tax);
 
+  if (qStr && !words.length && !bigrams.length && !topic) return { query: qStr, fromCache, totalMatches: 0, results: [] };
+  let symptomTerms = [];
+  if (suppliedVersions.length) {
+    const remainder = qStr.replace(PRODUCT_VERSION, ' ').replace(/\.?\bps1\b/gi, ' ');
+    const hints = expandSearchTerms(remainder, tagVocab, tax);
+    symptomTerms = [...hints.words, ...hints.synonyms, ...hints.weakTerms].filter(w =>
+      !/^(?:script|scripts|脚本|中文|non-ascii|chinese|windows|powershell|pwsh|ps1|\.ps1)$/.test(w));
+  }
   const loaded = [];
   const df = new Map();
   const allTerms = [...words, ...synonyms, ...weakTerms];
@@ -403,6 +469,7 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     let specificStrongWords = 0;
     let weakStrongHits = 0;
     let weakSupportedWords = 0;
+    let languageHit = false;
     const matchedAsciiSet = new Set();
 
     for (const w of words) {
@@ -433,6 +500,7 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
       }
 
       if (directAny || synAny) {
+        if (w === '中文') languageHit = true;
         matchedWords += 1;
         if (/^[a-z][a-z0-9._:-]{1,}$/i.test(w)) matchedAsciiSet.add(w);
       } else {
@@ -459,6 +527,10 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
       else if (bodyLow.includes(bg)) score += 1.5;
     }
 
+    // A preference for writing in Chinese is not a match for every Chinese-language problem.
+    if (languageHit && words.length > 1 && matchedWords === 1 && !weakStrongHits && !topic) continue;
+    const topicMatch = Boolean(topic && c.project && c.tags.includes(topic));
+    if (topicMatch) score += 45;
     if ((words.length > 0 || synonyms.length > 0 || weakTerms.length > 0) && score === 0) continue;
 
     if (c.tier === 3) score += 6;
@@ -497,10 +569,12 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     const totalConceptSupport = matchedWords + weakSupportedWords;
     const wordCoverage = words.length > 0 ? totalConceptSupport / words.length : 1;
 
-    const autoRecall = Boolean(
-      c.status === 'approved' &&
-      hasAppliesWhen &&
-      !notWhenSuppressed &&
+    const boundary = versionDecision(c, suppliedVersions, qStr, symptomTerms, textHasTerm);
+    if (boundary === 'not_when' || boundary === 'version_mismatch') {
+      if (!notWhenSuppressed) score = Math.max(1, score * 0.35 - 18);
+      notWhenSuppressed = true;
+    }
+    const directMatch =
       score >= 42 &&
       strongHits >= 1 &&
       matchedAsciiRatio >= 0.5 &&
@@ -508,11 +582,24 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
         (strongHits >= 2 && (specificStrongWords >= 2 || (unmatchedAscii === 0 && wordCoverage >= (specificStrongWords >= 1 ? 0.5 : 0.75)))) ||
         (specificStrongWords >= 1 && score >= 48 && wordCoverage >= 0.4 && (matchedWords >= 2 || words.length <= 2) && (unmatchedAscii === 0 || specificStrongWords >= 2)) ||
         (weakStrongHits >= 1 && unmatchedAscii === 0 && totalConceptSupport >= words.length)
-      ),
-    );
+      );
+    const projectMatch = topicMatch && c.kind === 'project' && !suppliedVersions.length &&
+      c.appliesWhen === 'Working in project ' + scope && !c.notWhen && unmatchedAscii === 0;
+    const autoRecall = Boolean(!boundary && c.status === 'approved' && hasAppliesWhen &&
+      !notWhenSuppressed && (directMatch || projectMatch));
 
+    const excluded = c.isRetired || c.isArchived || notWhenSuppressed;
+    const reason = c.isRetired || c.isArchived ? c.status
+      : notWhenSuppressed ? (boundary === 'version_mismatch' ? boundary : 'not_when')
+        : c.status !== 'approved' ? 'not_approved'
+          : !hasAppliesWhen ? 'missing_scope'
+            : boundary || (autoRecall ? 'strong_match' : 'insufficient_evidence');
     results.push({
       rel: c.rel,
+      project: c.project || undefined,
+      topicMatch,
+      decision: excluded ? 'excluded' : autoRecall ? 'auto' : 'review',
+      reason,
       title: c.title,
       kind: fmKind || undefined,
       status: c.status,
@@ -536,13 +623,27 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     });
   }
 
-  results.sort((a, b) => b.score - a.score || (b.updated || '').localeCompare(a.updated || ''));
+  // Two competing project decisions should lead to a choice, never silent injection.
+  if (topic) {
+    const matching = results.filter(r => r.topicMatch && r.status === 'approved' && r.decision !== 'excluded');
+    if (matching.length > 1) for (const row of matching) {
+      row.autoRecall = false;
+      row.decision = 'review';
+      row.reason = 'multiple_rules';
+    }
+  }
+  results.sort((a, b) => Number(a.decision === 'excluded') - Number(b.decision === 'excluded')
+    || b.score - a.score || (b.updated || '').localeCompare(a.updated || '') || a.rel.localeCompare(b.rel));
   const snippetTerms = [...allTerms, ...bigrams];
   return {
     query: qStr,
     fromCache,
     totalMatches: results.length,
-    results: results.slice(0, maxLimit).map(({ card, ...row }) => ({ ...row, snippet: buildSnippet(card, snippetTerms) })),
+    results: results.slice(0, maxLimit).map(({ card, ...row }) => {
+      const correction = latestCorrection(card.body);
+      return { ...row, ...(correction && { corrected: true }),
+        snippet: correction ? correction.slice(0, 180) : buildSnippet(card, snippetTerms) };
+    }),
   };
 }
 
@@ -551,23 +652,33 @@ export { searchVaultCards as searchMemory };
 if (isMainModule(import.meta.url)) {
   const argv = process.argv.slice(2);
   const asJson = argv.includes('--json');
+  const explain = argv.includes('--explain');
   const includeRetired = argv.includes('--include-retired');
+  const projectIdx = argv.indexOf('--project');
+  if (projectIdx >= 0 && (!argv[projectIdx + 1] || argv[projectIdx + 1].startsWith('--'))) {
+    console.error('Missing --project value');
+    process.exit(2);
+  }
+  const project = projectIdx === -1 ? undefined : argv[projectIdx + 1];
   const limitIdx = argv.indexOf('--limit');
   const limit = limitIdx >= 0 && argv[limitIdx + 1] ? parseIntParam(argv[limitIdx + 1], 8, { min: 1 }) : 8;
   const queryParts = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--json' || argv[i] === '--include-retired') continue;
-    if (argv[i] === '--limit') { i++; continue; }
+    if (argv[i] === '--json' || argv[i] === '--explain' || argv[i] === '--include-retired') continue;
+    if (argv[i] === '--limit' || argv[i] === '--project') { i++; continue; }
     queryParts.push(argv[i]);
   }
-  const res = searchVaultCards({ query: queryParts.join(' '), includeRetired, limit });
+  const res = searchVaultCards({ project, query: queryParts.join(' '), includeRetired, limit });
   if (asJson) {
     console.log(JSON.stringify(res, null, 2));
   } else {
     console.log(`Query: ${res.query} (${res.totalMatches} matches, fromCache=${res.fromCache})`);
     for (const r of res.results) {
       console.log(`- [${'★'.repeat(r.tier || 3)}] (${r.score}) ${r.rel} — ${r.title}`);
+      if (explain) console.log(`  ${r.decision} (${r.reason})${r.project ? ' · ' + r.project : ''}`);
       if (r.applies_when) console.log(`  applies_when: ${r.applies_when}`);
+      if (explain && r.not_when) console.log(`  not_when: ${r.not_when}`);
+      if (explain && r.snippet && r.decision !== 'excluded') console.log('  ' + r.snippet);
     }
   }
 }

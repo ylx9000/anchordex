@@ -9,7 +9,7 @@ Pull-based, self-verifying long-term memory stored as plain Markdown cards in yo
 
 ## Execution Mode
 
-1. **Prefer MCP Tools (when connected)**: Call `memory_index`, `memory_search`, `memory_read`, `memory_write`, `memory_correct`, `memory_verify`, and `memory_harvest` directly (server name `memory-vault` or `memory_vault`). On a fresh vault, calling `memory_index({ action: "read" })` initializes the local skeleton automatically.
+1. **Prefer MCP Tools (when connected)**: Call `memory_index`, `memory_search`, `memory_read`, `memory_remember`, `memory_write`, `memory_correct`, `memory_verify`, and `memory_harvest` directly (server name `memory-vault` or `memory_vault`). On a fresh vault, calling `memory_index({ action: "read" })` initializes the local skeleton automatically.
 2. **CLI Fallback (when MCP is unavailable)**:
    - Never assume the user's current working directory (`cwd`) contains `./scripts/`.
    - Resolve `SCRIPT_DIR` relative to the directory containing this `SKILL.md` (`SKILL_DIR`):
@@ -28,6 +28,12 @@ Pull-based, self-verifying long-term memory stored as plain Markdown cards in yo
 4. **Immutable corrections & lifecycle**: Never erase wrong claims—prepend dated blocks via `memory_correct`, retire obsolete cards via `--supersede <new-card>`, and freeze finished projects via `status: archived` (searchable, exempt from 30-day staleness warnings).
 5. **Derived index & clean encoding**: Never hand-edit `00-System/INDEX.md` routes—configure `00-System/routes.json` and rebuild via `memory_index`. Write `.md`/`.json`/`.mjs` as UTF-8 without BOM (`.ps1` on Windows PowerShell 5.1 requires UTF-8 BOM).
 
+### Capture & Recall
+
+- On an explicit “remember this” request, pass one concrete fact to `memory_remember({ text })`. Supply `project` (stable owner/repo ID) for project rules. Reuse it for searches and reads. Ask for the missing scope if it cannot be established. Use `approve: true` only for confirmed rules with a project or explicit `applies_when`. Other captures are drafts.
+- `dry_run: true` previews without writing. Report the returned `action`. On `duplicate`, reuse the card. On `review`, compare the existing text, scope and exceptions. Use `memory_correct` for a changed fact. Only use `allow_similar: true` when both rules should coexist.
+- Start with `memory_read({ query, project })`. On `choose`, resolve the missing condition or ask a focused question. Never apply an excluded card. For a known `rel`, choose `level: 0` for metadata, `1` for the conclusion, `2` for details and `3` for the original. Respect replacement notices and recheck local anchors.
+
 ## Folder & `kind` Quick Map
 
 | Directory | `kind` | Scope |
@@ -45,7 +51,8 @@ Pull-based, self-verifying long-term memory stored as plain Markdown cards in yo
 |---|---|---|
 | `memory_index` | `memory-index.mjs [--init] --write` | Auto-init vault, read `INDEX.md`, rebuild index & hash-isolated cache |
 | `memory_search` | `memory-search.mjs "<query>" [--json] [--limit N]` | Hybrid EN/CJK field-weighted IDF search with strict/weak taxonomy |
-| `memory_read` | Read `<VAULT>/<rel>` directly | Read card + credibility tier & supersession notice |
+| `memory_read` | `cli.mjs read <rel> [--level 0..3]` or `cli.mjs read --query "<query>" [--project ID]` | Read by path or select a unique scoped match |
+| `memory_remember` | `cli.mjs remember "<text>" [--project ID] [--applies-when CONDITION] [--approve] [--dry-run]` | Capture, compare and verify before writing |
 | `memory_write` | Write UTF-8 no-BOM `.md` + `memory-verify.mjs <rel>` + `memory-index.mjs --write` | Atomic card write (`writeFileAtomic`) + anchor gate |
 | `memory_correct` | `memory-correct.mjs <rel> --claim "..." --actual "..." [--verify] [--supersede <new>] --rebuild` | Prepend immutable dated correction or supersede |
 | `memory_verify` | `memory-verify.mjs [<rel> \| --all] [--strict]` | Verify file paths, `file:line`, counts, and `superseded_by` |

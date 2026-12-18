@@ -47,6 +47,16 @@ npx -y anchordex install --target auto   # 发布至 npm 后可直接免克隆�
 npx -y anchordex mcp                     # 直接作为 stdio MCP Server 启动
 ```
 
+**试写一张项目卡，再按问题调阅：**
+
+```bash
+node scripts/cli.mjs remember "这个项目统一使用 pnpm 安装依赖。" --project demo/web --dry-run
+node scripts/cli.mjs remember "这个项目统一使用 pnpm 安装依赖。" --project demo/web --approve
+node scripts/cli.mjs read --query "这个项目用哪个包管理器？" --project demo/web
+```
+
+`--dry-run` 仅预演。省略 `--approve` 时保存为 `draft`，手动检索可见，自动召回跳过。将 `demo/web` 换成实际项目标识，读写时保持一致。全局卡片获批时需通过 `--applies-when` 指明适用条件。
+
 ## 为什么做 AnchorDex？
 
 | 传统平面提示词记忆的痛点 | AnchorDex 的解法 |
@@ -98,7 +108,7 @@ AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CL
 本地真相  ─▶ ~/.memory-vault/（writeFileAtomic 原子替换 + 按 Vault 路径哈希隔离缓存）
 ```
 
-### 从 1.0 升级
+### 从 1.0 / 1.1 升级
 
 1. 备份 Vault 与客户端配置。使用与首次安装相同的 `--target` 重新运行安装器。安装器会保留已配置的库路径。若各端使用不同的库，请显式指定 `--vault`。将记忆库和技能目录分开放置。
 2. 重启客户端。安装器会重建新版缓存。手动部署时，在设置 `MEMORY_VAULT_DIR` 后运行 `node scripts/cli.mjs index --write`。已有卡片无需转换。手动检索仍可查到草稿与归档卡，自动召回只接收 `approved` 卡片。
@@ -115,15 +125,28 @@ AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CL
 
 - **`00-System/INDEX.md`**：维护紧凑的场景路由表与摘要，Agent 在执行陌生任务前先查索引，再按需读取具体卡片正文。
 - **`00-System/INDEX-full.md` 与路径隔离缓存**：生成全量元数据清单及单文件 JSON 检索缓存（`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`），读取前逐卡核对 `lstatSync` 元数据，原地直接修改卡片时自动失效并重新扫描。
+- **分层调阅（`memory_read`）**：传入 `rel` 默认返回完整原文，传入 `query` 时仅在首选卡唯一满足自动召回条件时返回摘要。多张卡均适用或版本不明时，返回候选及适用条件，供 Agent 继续核对。
+
+| `level` | 调阅内容 | CLI 用法 |
+| --- | --- | --- |
+| `0` | 标题、状态、可信度与替代提示 | `read <rel> --level 0` |
+| `1` | 最新更正或结论段首段，默认最多 360 个字符 | `read --query "PowerShell 5.1 中文乱码"` |
+| `2` | 解决步骤、适用边界与证据，默认最多 1,200 个字符 | `read <rel> --level 2` |
+| `3` | 完整 Markdown 原文，含 YAML 与更正历史 | `read <rel>` |
+
+`--max-chars` 限制正文字符数。已更正卡片的 `1` / `2` 级只摘录最新更正。已退役卡片在简读时仅显示元数据与提示。
 
 ### 2. 作用域边界与精准弃权
 
+- **项目标识（`project_id`）**：`remember`、`search` 与 `read` 共用 `--project`（MCP 参数 `project`，Hooks 读取 `MEMORY_VAULT_PROJECT`）。检索包含全局卡与同项目卡。未指定项目时只检索全局卡。项目标识用于筛选，共享 Vault 的文件与完整索引仍在本机可读。
+- **口语检索（`search --explain`）**：输入“之前那个中文脚本乱码怎么解决的”，可查看候选卡的 `decision`（`auto` / `review` / `excluded`）及原因。示例卡要求 PowerShell 5.1，缺少版本时提示 `version_needed`，明确使用 PowerShell 7 时排除。
 - **作用域声明（`applies_when` / `not_when`）**：每张卡片在 YAML frontmatter 中声明明确适用条件，缺少边界定义或已退役的卡片不进入常规召回。
 - **分层混合检索（`memory-search.mjs`）**：基于中英双语 字段加权与平滑 IDF，严格区分双向等价别名（`strict`）、单向弱关联（`weak`）与跨领域泛词（`generic`）。
 - **`PreInvocation` 弃权门槛**：仅在特异度与覆盖度达标时按需注入 `0–3` 张卡片；无关提问静默返回 `{}`，避免向上下文注入噪声。
 
 ### 3. 锚点实测与写前门禁
 
+- **一句话写卡（`memory_remember`）**：根据 `text` 补齐分类、标题、标签与相对路径。正文和作用域相同的有效卡返回 `duplicate`，相似卡返回 `review` 并列出原有结论。确认两条规则确需并存时可传 `--allow-similar`，旧结论有误时使用 `memory_correct`。同一条草稿补齐条件后可用 `--approve` 原地批准。
 - **落盘校验（`memory-verify.mjs`）**：对照本机文件系统校验卡片中引用的文件路径、`file:line` 行号、计数断言与 `superseded_by` 链接。
 - **写前拦截**：`memory_write` 或 `memory_correct` 校验存在 `FAIL` 时，MCP 返回 `isError: true` 并跳过重建 `INDEX.md` 与检索缓存。
 - **旁路兜底（`PostToolUse` + `Stop`）**：`PostToolUse` 剥离 UTF-8 BOM 并登记改动路径；`Stop` 在 Git 与非 Git 仓库下统一校验已登记改动与 `[git-delta]` 直接写入，确认 `0 FAIL` 后再刷新索引与基线。
@@ -170,6 +193,7 @@ node scripts/install.mjs --uninstall --target auto
 ```bash
 npm test            # 端到端隔离测试（MCP、Hooks、原子写、多端安装、零初始化冷启动）
 npm run test:eval   # 中英文准确率、负例弃权门禁与原地编辑缓存失效评测
+npm run test:package # 离线打包安装、CLI 写卡、项目调阅与 MCP 启动
 npm run check       # UTF-8 无 BOM、LF 换行、版本号一致性与敏感信息扫描
 npm run status      # 各端安装状态与 Vault 路径对齐报告
 ```

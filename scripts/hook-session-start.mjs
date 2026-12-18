@@ -48,7 +48,7 @@ function main() {
   const msg = [
     `[Memory Vault active (${summary})]`,
     'Search before unfamiliar tasks: memory_search + verify applies_when / superseded_by and re-verify paths/numbers before citing.',
-    'Write with memory_write (applies_when required; omit verified_at unless verified; mark deduced claims clearly); use memory_correct for outdated cards; never hand-edit INDEX.md routes.',
+    'Capture a draft with memory_remember or write with memory_write (applies_when required; omit verified_at unless verified; mark deduced claims clearly); use memory_correct for outdated cards; never hand-edit INDEX.md routes.',
   ].join('\n');
 
   const out = isClaude

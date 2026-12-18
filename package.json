@@ -1,6 +1,6 @@
 {
   "name": "anchordex",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "AnchorDex — On-demand, self-verifying Markdown Memory Vault (Skill + MCP + Hooks) with applies_when scoping, abstention-first auto-recall, anchor checks, and cross-agent sharing.",
   "type": "module",
   "license": "MIT",
@@ -42,7 +42,7 @@
     "install:agent": "node ./scripts/install.mjs --target auto",
     "status": "node ./scripts/install.mjs --status",
     "check": "node ./scripts/ci-check.mjs",
-    "test": "node ./tests/test-suite.mjs && node ./tests/test-regressions.mjs",
+    "test": "node ./tests/test-suite.mjs && node ./tests/test-regressions.mjs && node ./tests/test-cards.mjs",
     "test:eval": "node ./tests/test-search-eval.mjs",
     "test:package": "node ./tests/test-package.mjs",
     "prepublishOnly": "npm run check && npm test && npm run test:eval && npm run test:package"

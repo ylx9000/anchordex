@@ -47,6 +47,16 @@ npx -y anchordex install --target auto   # full installer via npm once published
 npx -y anchordex mcp                     # direct stdio MCP server entrypoint
 ```
 
+**Try it — capture a project rule & read it back by topic:**
+
+```bash
+node scripts/cli.mjs remember "Use pnpm to install dependencies." --project demo/web --dry-run
+node scripts/cli.mjs remember "Use pnpm to install dependencies." --project demo/web --approve
+node scripts/cli.mjs read --query "Which package manager does this project use?" --project demo/web
+```
+
+`--dry-run` previews the card. Omit `--approve` to save a searchable draft excluded from auto-recall. Replace `demo/web` with the same project ID on reads and writes. To approve a global card, specify its scope with `--applies-when`.
+
 ## Why AnchorDex?
 
 | Pain point with flat prompt memory | How AnchorDex solves it |
@@ -98,7 +108,7 @@ Turn End     ─▶ Stop Hook (checks PostToolUse + [git-delta]; rebuilds index 
 Shared Store ─▶ ~/.memory-vault/ (atomic rename via writeFileAtomic + per-vault SHA-1 cache)
 ```
 
-### Upgrading from 1.0
+### Upgrading from 1.0 / 1.1
 
 1. Back up the vault and client settings. Run the installer again with the same target. It retains the existing vault location. If clients use different locations, specify `--vault` explicitly. Keep vaults and installation directories separate.
 2. Restart the clients. Installation rebuilds the new cache. For manual deployments set `MEMORY_VAULT_DIR` and run `node scripts/cli.mjs index --write`. Existing cards require no conversion. Manual search includes drafts and archives. Automatic recall requires `approved` status.
@@ -115,15 +125,28 @@ Cooperating local writes, corrections and index rebuilds serialize on `.state/an
 
 - **`00-System/INDEX.md`**: Maintains a concise routing table and recent-card summary so agents inspect available topics without pre-loading full notes into every conversation.
 - **`00-System/INDEX-full.md` & Hash-Isolated Cache**: Generates a full metadata catalog alongside a single-file JSON cache (`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`), checking per-card `lstatSync` metadata so direct file edits invalidate stale cache entries automatically.
+- **Layered Reads (`memory_read`)**: `rel` defaults to the full Markdown card. With `query`, a single eligible top match returns a summary. Ambiguous matches and missing version details return candidates with their applicability conditions.
+
+| `level` | Content | CLI Example |
+| --- | --- | --- |
+| `0` | Title, status, credibility tier & replacement notice | `read <rel> --level 0` |
+| `1` | Latest correction or first paragraph of the answer, up to 360 characters by default | `read --query "PowerShell 5.1 ps1 BOM encoding"` |
+| `2` | Solution, scope & evidence, up to 1,200 body characters by default | `read <rel> --level 2` |
+| `3` | Full Markdown, including YAML & correction history | `read <rel>` |
+
+`--max-chars` caps body characters. Levels `1` and `2` show only the latest correction on corrected cards. Compact reads of retired cards return metadata and a notice.
 
 ### 2. Applicability Boundaries & Abstention
 
+- **Project Scoping (`project_id`)**: `remember`, `search` and `read` accept `--project` (MCP `project`, Hooks `MEMORY_VAULT_PROJECT`). Search includes global cards and cards matching the specified project. Omitting the ID limits results to global cards. This filter leaves local files and the full vault catalog accessible.
+- **Recall Decisions (`search --explain`)**: Inspect `auto`, `review` or `excluded` and the reason for each match. For the PowerShell 5.1 example, a missing version yields `version_needed` and an explicit PowerShell 7 query excludes the card.
 - **Explicit Scoping (`applies_when` / `not_when`)**: Every active card declares concrete trigger conditions in YAML frontmatter. Cards missing required boundaries are excluded from active auto-recall.
 - **Layered Hybrid Search (`memory-search.mjs`)**: Scores EN/CJK queries with field-weighted IDF while separating strict synonym groups (`strict`), unidirectional weak associations (`weak`), and cross-domain generic terms (`generic`).
 - **Abstention-First `PreInvocation` Hook**: Injects `0–3` relevant cards when specificity thresholds are met, and returns `{}` silently on unrelated prompts to keep context clean.
 
 ### 3. Anchor Verification & Write Guards
 
+- **One-Sentence Capture (`memory_remember`)**: Derives a category, title, tags and relative path from `text`. Matching active text and scope return `duplicate`. Similar notes return `review` with existing conclusions. Use `--allow-similar` for distinct rules that should coexist, or `memory_correct` to correct an outdated claim. Repeat the draft with `--approve` and its scope to promote it in place.
 - **Disk-Backed Checks (`memory-verify.mjs`)**: Verifies referenced local file paths, `file:line` anchors, numeric counts, and `superseded_by` links against the filesystem.
 - **Write Gate**: Writes or corrections with failing anchors return `isError: true` from MCP and skip updating `INDEX.md` and the search cache until resolved.
 - **Direct-Edit Guards**: `PostToolUse` strips UTF-8 BOMs and stages modified paths without premature indexing; `Stop` validates staged writes and `[git-delta]` direct edits across both Git and non-Git vaults before rebuilding indexes.
@@ -170,6 +193,7 @@ node scripts/install.mjs --uninstall --target auto
 ```bash
 npm test            # Isolated E2E suite (MCP, hooks, atomic writes, multi-client install, cold start)
 npm run test:eval   # EN/CJK precision, abstention benchmark, and in-place cache invalidation
+npm run test:package # Offline package install, CLI capture, scoped reads & MCP startup
 npm run check       # UTF-8 no-BOM, LF line endings, version parity, and secret scan
 npm run status      # Read-only cross-client Vault status report
 ```

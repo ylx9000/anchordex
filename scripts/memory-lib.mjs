@@ -493,9 +493,19 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
   };
 }
 
+// Scope is an explicit label, never guessed from a shared server's working directory.
+export function projectId(value = process.env.MEMORY_VAULT_PROJECT) {
+  if (value == null) return '';
+  if (typeof value !== 'string' || !/^[\p{L}\p{N}][\p{L}\p{N}._/@-]{0,127}$/u.test(value)) {
+    throw new Error('Expected a project ID such as owner/repo');
+  }
+  return value;
+}
+
 export function searchCard(rel, st, parsed, au) {
   return {
     rel, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size,
+    project: parsed.fm?.project_id == null ? '' : String(parsed.fm.project_id).trim() || '(invalid)',
     kind: String(parsed.fm?.kind || '').trim().toLowerCase(),
     title: au.title, status: au.status, tier: au.tier, tags: au.tags,
     isRetired: au.isRetired, isArchived: au.isArchived, updated: au.updated,

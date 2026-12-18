@@ -2,6 +2,19 @@
 
 All notable changes to AnchorDex are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v1.2.0] - 2026-12-18
+
+### Added
+
+- Capture a fact with `memory_remember` or `anchordex remember`. Preview, save a draft, compare similar cards and approve confirmed rules under the local vault lock.
+- Read by path or query with `memory_read` and `anchordex read`. Choose metadata, conclusion, details or full Markdown and optionally cap body characters.
+- Scope recall to an explicit project ID. Explain search decisions, recognize common Chinese follow-up questions and check named runtime versions.
+- Exercise concurrent capture, project conflicts, draft approval, multilingual queries and compact reads in CLI, MCP, Hook and offline package tests.
+
+### Upgrade
+
+Reinstall for the same client and restart it to register the eighth MCP tool. For manual deployments select the vault and rebuild the search cache with `node scripts/cli.mjs index --write`. Existing cards remain global. Reading by path still defaults to the original Markdown.
+
 ## [v1.1.0] - 2026-12-18
 
 ### Changes
