@@ -17,13 +17,15 @@ import {
   localDay,
   parseIntParam,
 } from './memory-lib.mjs';
+import { verifyCandidate } from './memory-verify.mjs';
+import { withVaultLock } from './vault-lock.mjs';
 import { searchMemory } from './memory-search.mjs';
 
 const execFile = promisify(execFileCb);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SUPPORTED_PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
-let PKG_VERSION = '1.0.0';
+let PKG_VERSION = '1.1.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'package.json'), 'utf8'));
   if (pkg?.version) PKG_VERSION = String(pkg.version);
@@ -217,7 +219,7 @@ async function handleRead(args) {
   };
 }
 
-async function handleWrite(args) {
+function commitWrite(args) {
   const { norm, abs } = safeResolveRel(args?.rel);
   const topDir = norm.split('/')[0];
   if (!norm.endsWith('.md') || !ALLOWED_TOP_DIRS.has(topDir)) {
@@ -254,10 +256,6 @@ async function handleWrite(args) {
     const oldFm = parseCard(oldText).fm;
     const rawCreated = oldFm?.created ? String(oldFm.created).trim().slice(0, 10) : '';
     if (/^\d{4}-\d{2}-\d{2}$/.test(rawCreated)) created = rawCreated;
-    const bDir = path.join(BACKUP_ROOT, 'mcp-write-' + created + '-' + Date.now());
-    fs.mkdirSync(bDir, { recursive: true });
-    backupPath = path.join(bDir, path.basename(abs));
-    fs.writeFileSync(backupPath, oldText, 'utf8');
   }
 
   const today = localDay();
@@ -294,18 +292,24 @@ async function handleWrite(args) {
   fmLines.push('---');
 
   const fullText = fmLines.join('\n') + '\n\n' + body + '\n';
-  writeFileAtomic(abs, fullText);
-
-  let verifyReport = null;
-  if (args?.auto_verify !== false) {
-    const vRes = await runTool('memory-verify.mjs', [norm, '--json']);
-    verifyReport = tryJson(vRes.stdout) || { exitCode: vRes.exitCode, raw: vRes.stdout.trim() };
-  }
-  const verifyFailCount = Array.isArray(verifyReport?.fail)
-    ? verifyReport.fail.length
-    : (typeof verifyReport?.exitCode === 'number' && verifyReport.exitCode !== 0 ? 1 : 0);
+  const verifyReport = args.auto_verify === false ? null : verifyCandidate(norm, fullText);
+  const verifyFailCount = verifyReport?.fail.length || 0;
   const verifyPassed = verifyReport ? verifyFailCount === 0 : null;
+  if (verifyPassed !== false) {
+    if (existed) {
+      fs.mkdirSync(BACKUP_ROOT, { recursive: true });
+      const bDir = fs.mkdtempSync(path.join(BACKUP_ROOT, 'mcp-write-' + created + '-'));
+      backupPath = path.join(bDir, path.basename(abs));
+      fs.copyFileSync(abs, backupPath);
+    }
+    writeFileAtomic(abs, fullText);
+  }
+  return { norm, abs, existed, backupPath, verifyReport, verifyPassed, verifyFailCount, verifiedAtIgnoredDraft };
+}
 
+async function handleWrite(args) {
+  const { norm, abs, existed, backupPath, verifyReport, verifyPassed, verifyFailCount, verifiedAtIgnoredDraft } =
+    withVaultLock(() => commitWrite(args));
   let indexOut = null;
   if (args?.auto_index !== false) {
     if (verifyPassed === false) {
@@ -317,18 +321,20 @@ async function handleWrite(args) {
   }
 
   const out = {
-    ok: verifyPassed !== false,
+    ok: verifyPassed !== false && !indexOut?.exitCode,
     rel: norm,
     abs,
-    overwrote: existed,
+    committed: verifyPassed !== false,
+    overwrote: existed && verifyPassed !== false,
     backupPath,
     verifyPassed,
     verify: verifyReport,
     index: indexOut,
   };
+  if (indexOut?.exitCode) out.error = 'Card committed but indexing failed. Retry memory_index rebuild.';
   if (verifiedAtIgnoredDraft) out.note = 'status=draft omits verified_at automatically.';
   if (verifyPassed === false) {
-    out.error = `${verifyFailCount} memory-verify FAIL(s); index rebuild skipped. Fix immediately via memory_correct or overwrite.`;
+    out.error = `${verifyFailCount} memory-verify FAIL(s); index rebuild skipped. No changes committed. Correct the input and retry.`;
     out.warning = out.error;
   }
   return out;
@@ -337,7 +343,7 @@ async function handleWrite(args) {
 async function handleCorrect(args) {
   const { norm, abs } = safeResolveRel(args?.rel);
   if (!fs.existsSync(abs)) throw new Error('Card not found: ' + norm);
-  const cliArgs = [norm];
+  const cliArgs = ['--json', '--', norm];
   if (args?.supersede_target) cliArgs.push('--supersede', safeResolveRel(args.supersede_target).norm);
   if (args?.claim) cliArgs.push('--claim', String(args.claim));
   if (args?.actual) cliArgs.push('--actual', String(args.actual));
@@ -346,30 +352,20 @@ async function handleCorrect(args) {
   if (args?.dry) cliArgs.push('--dry');
 
   const res = await runTool('memory-correct.mjs', cliArgs);
-  if (res.exitCode !== 0) throw new Error('memory-correct failed: ' + (res.stderr || res.stdout).trim());
-  let verifyReport = null;
-  let verifyPassed = null;
-  let indexOut = null;
-  if (!args?.dry) {
-    const vRes = await runTool('memory-verify.mjs', [norm, '--json']);
-    verifyReport = tryJson(vRes.stdout) || { exitCode: vRes.exitCode, raw: vRes.stdout.trim() };
-    const failCount = Array.isArray(verifyReport?.fail)
-      ? verifyReport.fail.length
-      : (typeof verifyReport?.exitCode === 'number' && verifyReport.exitCode !== 0 ? 1 : 0);
-    verifyPassed = failCount === 0;
-    if (args?.rebuild !== false) {
-      if (!verifyPassed) {
-        indexOut = { skipped: true, reason: 'memory-verify failed; skipped INDEX.md and cache rebuild' };
-      } else {
-        const iRes = await runTool('memory-index.mjs', ['--write']);
-        indexOut = { exitCode: iRes.exitCode, output: (iRes.stdout + ' ' + iRes.stderr).trim() };
-      }
-    }
+  const result = tryJson(res.stdout);
+  if (!result?.verify) throw new Error('memory-correct failed: ' + (res.stderr || res.stdout).trim());
+  if (res.exitCode !== 0) {
+    return { ...result, ok: false, rel: norm, verifyPassed: false, index: { skipped: true },
+      error: 'Correction failed verification. No changes committed.' };
   }
-  const out = { ok: verifyPassed !== false, rel: norm, output: res.stdout.trim(), verifyPassed, verify: verifyReport, index: indexOut };
-  if (verifyPassed === false) {
-    out.error = 'memory-verify reported FAIL after correction; index rebuild skipped.';
-    out.warning = out.error;
+  const out = { ...result, ok: true, rel: norm, verifyPassed: true, index: null };
+  if (result.committed && args?.rebuild !== false) {
+    const rebuild = await runTool('memory-index.mjs', ['--write']);
+    out.index = { exitCode: rebuild.exitCode, output: (rebuild.stdout + ' ' + rebuild.stderr).trim() };
+    if (rebuild.exitCode) {
+      out.ok = false;
+      out.error = 'Correction committed but indexing failed. Retry memory_index rebuild.';
+    }
   }
   return out;
 }
@@ -385,6 +381,8 @@ async function handleVerify(args) {
     exitCode: vRes.exitCode,
     verify: tryJson(vRes.stdout) || { raw: (vRes.stdout + '\n' + vRes.stderr).trim() },
   };
+  if (out.verify.raw !== undefined) throw new Error('Invalid verifier output: ' + out.verify.raw.slice(0, 256));
+  out.ok = vRes.exitCode === 0;
   if (args?.audit) out.audit = summarizeAudit();
   return out;
 }
@@ -395,7 +393,9 @@ async function handleHarvest(args) {
   const client = ['all', 'claude', 'codex', 'antigravity', 'dsh'].includes(args?.client) ? args.client : 'all';
   const res = await runTool('memory-harvest.mjs', ['--days', String(days), '--client', client, '--limit', String(limit), '--json']);
   if (res.exitCode !== 0) throw new Error('memory-harvest failed: ' + (res.stderr || res.stdout).trim());
-  return tryJson(res.stdout) || { raw: res.stdout.trim() };
+  const result = tryJson(res.stdout);
+  if (!result) throw new Error('Invalid harvest JSON output');
+  return result;
 }
 
 const TOOL_HANDLERS = Object.assign(Object.create(null), {
@@ -573,10 +573,25 @@ async function dispatch(req) {
     }
     if (method === 'tools/call') {
       const name = String(params?.name || '');
-      const args = params?.arguments || {};
+      const args = params?.arguments ?? {};
       if (!Object.hasOwn(TOOL_HANDLERS, name)) return sendError(id, -32601, 'Unknown tool: ' + name);
       const fn = TOOL_HANDLERS[name];
       try {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected an arguments object');
+        const schema = TOOLS.find(tool => tool.name === name).inputSchema;
+        for (const key of schema.required || []) {
+          if (!Object.hasOwn(args, key)) throw new Error('Missing argument: ' + key);
+        }
+        for (const [key, value] of Object.entries(args)) {
+          const spec = schema.properties[key];
+          if (!Object.hasOwn(schema.properties, key)) throw new Error('Unknown argument: ' + key);
+          // Numeric options retain the documented fallback for invalid values.
+          if (spec.type === 'integer') continue;
+          if (spec.type === 'array' ? !Array.isArray(value) || value.some(v => typeof v !== 'string')
+            : typeof value !== spec.type || (spec.enum && !spec.enum.includes(value))) {
+            throw new Error('Invalid argument: ' + key);
+          }
+        }
         const res = await fn(args);
         return sendResult(id, {
           ...(res && res.ok === false ? { isError: true } : {}),
@@ -598,11 +613,6 @@ async function dispatch(req) {
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 let buf = '';
 let discardingOversized = false;
-const inFlight = new Set();
-let stdinEnded = false;
-function maybeExit() {
-  if (stdinEnded && inFlight.size === 0) process.exit(0);
-}
 const WRITE_TOOLS = new Set(['memory_write', 'memory_correct', 'memory_verify', 'memory_harvest']);
 const READ_TOOLS = new Set(['memory_search', 'memory_read']);
 
@@ -643,12 +653,8 @@ const handleLine = (line) => {
     sendError(null, -32600, 'Invalid Request');
     return;
   }
-  const task = scheduleDispatch(msg);
-  inFlight.add(task);
-  task.finally(() => {
-    inFlight.delete(task);
-    maybeExit();
-  });
+  // Node drains queued stdout and child-process handles after stdin EOF.
+  scheduleDispatch(msg).catch(err => sendError(msg.id, -32603, err.message));
 };
 process.stdin.on('data', (chunk) => {
   if (discardingOversized) {
@@ -678,6 +684,4 @@ process.stdin.on('end', () => {
   if (!discardingOversized && buf.trim()) {
     handleLine(buf.trim());
   }
-  stdinEnded = true;
-  maybeExit();
 });

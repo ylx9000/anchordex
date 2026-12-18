@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isMainModule } from './memory-lib.mjs';
+import { isMainModule, installedVaults, readPluginVaultDir } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -47,6 +47,11 @@ Installer flags passed directly (e.g. --target, --status, --uninstall, --dry-run
 }
 
 function runScript(scriptFile, args) {
+  if (scriptFile !== 'install.mjs' && !process.env.MEMORY_VAULT_DIR && !readPluginVaultDir()) {
+    const vaults = installedVaults();
+    if (vaults.length > 1) throw new Error('Multiple installed Vault paths. Set MEMORY_VAULT_DIR.');
+    if (vaults.length === 1) process.env.MEMORY_VAULT_DIR = vaults[0];
+  }
   const target = path.join(HERE, scriptFile);
   const res = spawnSync(process.execPath, [target, ...args], {
     stdio: 'inherit',

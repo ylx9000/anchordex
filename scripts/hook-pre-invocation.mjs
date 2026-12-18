@@ -3,13 +3,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { STATE_DIR } from './hook-state.mjs';
 import { searchVaultCards } from './memory-search.mjs';
-import { normalizeConvId, writeFileAtomic } from './memory-lib.mjs';
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(HERE, '..');
-const STATE_DIR = path.join(PLUGIN_ROOT, '.state');
+import { VAULT, normalizeConvId, writeFileAtomic } from './memory-lib.mjs';
 
 const outEmpty = () => process.stdout.write('{}');
 
@@ -43,24 +39,23 @@ async function main() {
 
   const convId = normalizeConvId(input.conversationId || input.session_id);
   const preFile = path.join(STATE_DIR, `pre-${convId}.json`);
-  const hash = crypto.createHash('sha1').update(prompt).digest('hex').slice(0, 16);
+  let version = 0;
+  try { version = fs.statSync(path.join(VAULT, '00-System', 'INDEX.md')).mtimeMs; } catch {}
+  const hash = crypto.createHash('sha1').update(JSON.stringify([VAULT, version, prompt])).digest('hex').slice(0, 16);
   try {
     const prev = JSON.parse(fs.readFileSync(preFile, 'utf8'));
-    if (prev && prev.hash === hash) return outEmpty();
+    if (prev && prev.hash === hash && Date.now() - prev.at < 60000) return outEmpty();
   } catch {}
-  try {
-    writeFileAtomic(preFile, JSON.stringify({ hash, at: Date.now() }));
-  } catch {}
-
   const res = searchVaultCards({ query: prompt, limit: 3 });
   const strong = (res.results || []).filter((r) => r.autoRecall === true).slice(0, 3);
   if (!strong.length) return outEmpty();
 
+  try { writeFileAtomic(preFile, JSON.stringify({ hash, at: Date.now() })); } catch {}
   const lines = ['[Memory Vault auto-recall — verify applies_when and local anchors before citing]'];
   for (const r of strong) {
     const star = '★'.repeat(r.tier || 3);
     const aw = r.applies_when ? ` (applies_when: ${r.applies_when.slice(0, 70)})` : '';
-    lines.push(`- ${star} \`${r.rel}\`: ${r.title.slice(0, 60)}${aw}`);
+    lines.push(`- ${star} [${r.status}, ${r.verified_at || 'unverified'}] \`${r.rel}\`: ${r.title.slice(0, 60)}${aw}`);
   }
 
   const out = isClaude

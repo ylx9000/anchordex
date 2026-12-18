@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// memory-search.mjs — Portable hybrid EN/CJK BM25+IDF search engine with single-file cache and high-precision autoRecall gate
+// memory-search.mjs — Portable hybrid EN/CJK field-weighted IDF search engine with single-file cache and high-precision autoRecall gate
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,13 +7,13 @@ import {
   CACHE_FILE,
   auditCard,
   parseCard,
-  firstLine,
+  latestCorrection,
+  searchCard,
   walk,
   localDay,
   isSystemArtifact,
   isMainModule,
-  collectVaultDirs,
-  safeResolveRel,
+  isVaultCard,
   parseIntParam,
   NOISE_RE,
   DAILY_RE,
@@ -217,7 +217,7 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
     if (mixed && mixed.length > 1) {
       for (const seg of mixed) handleSegment(seg);
     } else {
-      handleSegment(part);
+      handleSegment(part.replace(/[.:]+$/, ''));
     }
   }
 
@@ -245,11 +245,14 @@ export function expandSearchTerms(query, extraVocab = null, taxonomy = null) {
   return { words, synonyms, weakTerms, bigrams };
 }
 
-function buildSnippet(bodyLower, snippetBase, terms) {
-  for (const line of String(bodyLower || '').split('\n')) {
+function buildSnippet({body, snippetBase}, terms) {
+  const correction = latestCorrection(body);
+  if (correction) return correction.slice(0, 180);
+  for (const line of String(body || '').split('\n')) {
     const t = line.trim();
     if (!t || t === '---') continue;
-    if (terms.some((term) => t.includes(term))) return t.slice(0, 180);
+    const lower = t.toLowerCase();
+    if (terms.some((term) => lower.includes(term))) return t.slice(0, 180);
   }
   return String(snippetBase || '').slice(0, 180);
 }
@@ -258,42 +261,30 @@ function tryLoadCache() {
   try {
     const raw = fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, '');
     const cache = JSON.parse(raw);
-    if (!cache || cache.schemaVersion !== 1 || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
+    if (!cache || cache.schemaVersion !== 2 || cache.generatedAt?.slice(0, 10) !== localDay(new Date(Date.now())) || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
     if (path.resolve(cache.vault || '') !== path.resolve(VAULT)) return null;
 
     const idxSt = fs.statSync(INDEX_PATH);
-    if (Math.abs(idxSt.mtimeMs - Number(cache.indexMtimeMs || 0)) > 5 || idxSt.size !== Number(cache.indexSize || 0)) {
+    if (idxSt.mtimeMs !== cache.indexMtimeMs || idxSt.size !== Number(cache.indexSize || 0)) {
       return null;
     }
     let synMtimeMs = 0;
     try { synMtimeMs = fs.statSync(SYNONYMS_JSON).mtimeMs; } catch {}
-    if (Math.abs(synMtimeMs - Number(cache.synonymsMtimeMs || 0)) > 5) {
-      return null;
+    if (synMtimeMs !== cache.synonymsMtimeMs) return null;
+    // Match metadata only against paths discovered by a symlink-skipping walk.
+    // Never resolve a filesystem path supplied by the cache.
+    const byRel = new Map(cache.cards.map(c => [c.rel, c]));
+    if (byRel.size !== cache.cards.length) return null;
+    for (const fp of walk(VAULT)) {
+      const rel = path.relative(VAULT, fp).replace(/\\/g, '/');
+      if (!isVaultCard(rel)) continue;
+      const card = byRel.get(rel);
+      if (!card || typeof card.body !== 'string') return null;
+      const st = fs.lstatSync(fp);
+      if (!st.isFile() || st.mtimeMs !== card.mtimeMs || st.ctimeMs !== card.ctimeMs || st.size !== card.size) return null;
+      byRel.delete(rel);
     }
-    const cachedDirs = Object.entries(cache.dirMtimes || {});
-    const liveDirs = collectVaultDirs(VAULT);
-    if (cachedDirs.length !== liveDirs.length) return null;
-    for (const [d, cachedMtime] of cachedDirs) {
-      let dp;
-      if (d === '.') {
-        dp = VAULT;
-      } else {
-        try { dp = safeResolveRel(d, VAULT).abs; } catch { return null; }
-      }
-      let dSt;
-      try { dSt = fs.statSync(dp); } catch { return null; }
-      if (Math.abs(dSt.mtimeMs - Number(cachedMtime || 0)) > 5) return null;
-    }
-    for (const c of cache.cards) {
-      if (!c || !c.rel) return null;
-      let fp;
-      try { fp = safeResolveRel(c.rel, VAULT).abs; } catch { return null; }
-      let st;
-      try { st = fs.statSync(fp); } catch { return null; }
-      if (Math.abs(st.mtimeMs - Number(c.mtimeMs || 0)) > 5 || st.size !== Number(c.size || 0)) {
-        return null;
-      }
-    }
+    if (byRel.size) return null;
     const safeTagFreq = Object.create(null);
     for (const [k, v] of Object.entries(cache.tagFreq)) {
       if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') safeTagFreq[k] = v;
@@ -318,8 +309,7 @@ function scanVaultOnceForSearch(tax) {
     try { raw = fs.readFileSync(f, 'utf8'); } catch { continue; }
     const st = fs.statSync(f);
     const parsed = parseCard(raw);
-    const au = auditCard(rel, raw, st.mtimeMs, { vault: VAULT });
-    const updated = (parsed.fm && parsed.fm.updated) ? String(parsed.fm.updated).slice(0, 10) : localDay(st.mtime);
+    const au = auditCard(rel, raw, st.mtimeMs, { vault: VAULT, parsed });
     if (!au.isRetired) {
       for (const t of au.tags) {
         const tl = String(t).trim().toLowerCase();
@@ -328,23 +318,7 @@ function scanVaultOnceForSearch(tax) {
         }
       }
     }
-    cards.push({
-      rel,
-      title: au.title,
-      kind: (parsed.fm && parsed.fm.kind) ? String(parsed.fm.kind).trim().toLowerCase() : '',
-      status: au.status,
-      tier: au.tier,
-      isRetired: au.isRetired,
-      isArchived: au.isArchived,
-      tags: au.tags,
-      appliesWhen: au.appliesWhen,
-      notWhen: au.notWhen,
-      verifiedAt: au.verifiedAt,
-      supersededBy: au.supersededBy,
-      updated,
-      snippetBase: firstLine(parsed.body),
-      bodyLower: parsed.body.replace(/\r\n/g, '\n').toLowerCase(),
-    });
+    cards.push(searchCard(rel, st, parsed, au));
   }
   const activeCount = cards.filter((c) => !c.isRetired).length || 1;
   const tagVocab = buildTagVocab(tagFreq, activeCount);
@@ -378,7 +352,7 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
   const termPatternCache = new Map();
   const textHasTerm = (text, term) => {
     if (!text) return false;
-    if (term.length <= 3 && /^[a-z0-9]+$/i.test(term)) {
+    if ((term.length <= 3 || /\d/.test(term)) && /^[a-z0-9_-]+$/i.test(term)) {
       let re = termPatternCache.get(term);
       if (!re) {
         re = new RegExp(`(?:^|[^a-z0-9])${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`);
@@ -400,7 +374,7 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     const relLow = String(c.rel || '').toLowerCase();
     const awLow = String(c.appliesWhen || '').toLowerCase();
     const tagsJoined = tagsLower.join(' ');
-    const bodyLow = String(c.bodyLower || '');
+    const bodyLow = c.body.toLowerCase();
     const blob = titleLow + '\n' + tagsJoined + '\n' + awLow + '\n' + relLow + '\n' + bodyLow;
 
     for (const term of allTerms) {
@@ -510,7 +484,8 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
       const nwPhrases = nwLow.match(NW_PHRASE_RE) || [];
       const qLow = qStr.toLowerCase();
       const nwPhraseHit = nwPhrases.some((ph) => ph.length >= 4 && !QUERY_STOP.has(ph) && !posIdentity.includes(ph) && qLow.includes(ph));
-      if (nwDiffSpecificHits.length >= 1 || nwDiffWordHits.length >= 2 || nwBigramHits.length >= 2 || nwPhraseHit) {
+      const shortExclusion = /^[\u4e00-\u9fff]{2,3}$/.test(nwLow) && qLow.includes(nwLow);
+      if (shortExclusion || nwDiffSpecificHits.length >= 1 || nwDiffWordHits.length >= 2 || nwBigramHits.length >= 2 || nwPhraseHit) {
         notWhenSuppressed = true;
         score = Math.max(1, score * 0.35 - 18);
       }
@@ -523,7 +498,7 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
     const wordCoverage = words.length > 0 ? totalConceptSupport / words.length : 1;
 
     const autoRecall = Boolean(
-      !c.isRetired &&
+      c.status === 'approved' &&
       hasAppliesWhen &&
       !notWhenSuppressed &&
       score >= 42 &&
@@ -557,16 +532,17 @@ export function searchVaultCards({ query = '', kind = '', tag = '', includeRetir
       wordCount: words.length,
       unmatchedAscii,
       autoRecall,
-      snippet: buildSnippet(c.bodyLower, c.snippetBase, [...words, ...synonyms, ...weakTerms, ...bigrams]),
+      card: c,
     });
   }
 
   results.sort((a, b) => b.score - a.score || (b.updated || '').localeCompare(a.updated || ''));
+  const snippetTerms = [...allTerms, ...bigrams];
   return {
     query: qStr,
     fromCache,
     totalMatches: results.length,
-    results: results.slice(0, maxLimit),
+    results: results.slice(0, maxLimit).map(({ card, ...row }) => ({ ...row, snippet: buildSnippet(card, snippetTerms) })),
   };
 }
 

@@ -12,7 +12,7 @@ applies_when: Writing, verifying, correcting, archiving, or superseding cards in
 
 ## 1. Required YAML Frontmatter
 
-Cards without YAML frontmatter cannot be indexed or searched.
+Cards without YAML frontmatter remain visible for manual search and repair. Automatic recall requires approved status and a concrete applies_when.
 
 ```yaml
 ---

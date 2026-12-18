@@ -2,20 +2,16 @@
 // hook-session-start.mjs — Injects Memory Vault baseline and records initial git dirty baseline
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { VAULT, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
+import { STATE_DIR, dirtyCards } from './hook-state.mjs';
+import { VAULT, normalizeConvId, writeFileAtomic } from './memory-lib.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(HERE, '..');
-const STATE_DIR = path.join(PLUGIN_ROOT, '.state');
 const INDEX_PATH = path.join(VAULT, '00-System', 'INDEX.md');
 
 function pruneStaleState() {
   try {
     const cutoff = Date.now() - 7 * 86400000;
     for (const f of fs.readdirSync(STATE_DIR)) {
-      if (!f.endsWith('.json')) continue;
+      if (!/^(pre|base)-.*\.json$/.test(f)) continue;
       const p = path.join(STATE_DIR, f);
       try { if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p); } catch {}
     }
@@ -25,23 +21,7 @@ function pruneStaleState() {
 function captureDirtyBaseline(convId) {
   if (!convId) return;
   try {
-    const out = execFileSync('git', ['-C', VAULT, 'status', '--porcelain', '-uall'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const files = Object.create(null);
-    for (const line of out.split(/\r?\n/)) {
-      if (!line || line.length < 4) continue;
-      let rel = line.slice(3).trim();
-      if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
-      rel = rel.replace(/^"|"$/g, '').replace(/\\/g, '/');
-      if (!rel.endsWith('.md')) continue;
-      let abs;
-      try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
-      try { files[rel] = fs.statSync(abs).mtimeMs; } catch { files[rel] = 0; }
-    }
+    const files = dirtyCards();
     writeFileAtomic(path.join(STATE_DIR, `base-${convId}.json`), JSON.stringify({ startedAt: Date.now(), files }));
   } catch {}
 }

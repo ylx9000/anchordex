@@ -98,7 +98,15 @@ Turn End     ─▶ Stop Hook (checks PostToolUse + [git-delta]; rebuilds index 
 Shared Store ─▶ ~/.memory-vault/ (atomic rename via writeFileAtomic + per-vault SHA-1 cache)
 ```
 
-All card writes, index rebuilds, corrections, and installer config updates use `writeFileAtomic()` (same-directory temporary file + `renameSync` with transient lock retry) for safe concurrent access across clients.
+### Upgrading from 1.0
+
+1. Back up the vault and client settings. Run the installer again with the same target. It retains the existing vault location. If clients use different locations, specify `--vault` explicitly. Keep vaults and installation directories separate.
+2. Restart the clients. Installation rebuilds the new cache. For manual deployments set `MEMORY_VAULT_DIR` and run `node scripts/cli.mjs index --write`. Existing cards require no conversion. Manual search includes drafts and archives. Automatic recall requires `approved` status.
+3. Uninstall checks file hashes in `.anchordex-files.json` and removes only unchanged managed files. It leaves legacy directories without a manifest and user additions intact.
+
+With verification enabled, MCP rejects failed candidates before changing the original file. If indexing fails with `committed: true`, retry only the index rebuild. Preview corrections with `correct --dry-run`. Review `checks` and `unknown` in verification reports to understand coverage. Zero failures alone cannot establish factual accuracy.
+
+Cooperating local writes, corrections and index rebuilds serialize on `.state/anchordex.lock` inside the vault. Lock acquisition times out after ten seconds. If a crash leaves a lock, check its recorded PID and confirm all writers have stopped before clearing it. External editors and cross-machine synchronization operate independently.
 
 <details>
 <summary>Core Mechanisms (Index, Abstention, Anchor Guards, Bi-Temporal History)</summary>
@@ -106,12 +114,12 @@ All card writes, index rebuilds, corrections, and installer config updates use `
 ### 1. Compact Index & On-Demand Retrieval
 
 - **`00-System/INDEX.md`**: Maintains a concise routing table and recent-card summary so agents inspect available topics without pre-loading full notes into every conversation.
-- **`00-System/INDEX-full.md` & Hash-Isolated Cache**: Generates a full metadata catalog alongside a single-file JSON cache (`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`), checking per-card `statSync` metadata so direct file edits invalidate stale cache entries automatically.
+- **`00-System/INDEX-full.md` & Hash-Isolated Cache**: Generates a full metadata catalog alongside a single-file JSON cache (`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`), checking per-card `lstatSync` metadata so direct file edits invalidate stale cache entries automatically.
 
 ### 2. Applicability Boundaries & Abstention
 
 - **Explicit Scoping (`applies_when` / `not_when`)**: Every active card declares concrete trigger conditions in YAML frontmatter. Cards missing required boundaries are excluded from active auto-recall.
-- **Layered Hybrid Search (`memory-search.mjs`)**: Scores EN/CJK queries with BM25+IDF weighting while separating strict synonym groups (`strict`), unidirectional weak associations (`weak`), and cross-domain generic terms (`generic`).
+- **Layered Hybrid Search (`memory-search.mjs`)**: Scores EN/CJK queries with field-weighted IDF while separating strict synonym groups (`strict`), unidirectional weak associations (`weak`), and cross-domain generic terms (`generic`).
 - **Abstention-First `PreInvocation` Hook**: Injects `0–3` relevant cards when specificity thresholds are met, and returns `{}` silently on unrelated prompts to keep context clean.
 
 ### 3. Anchor Verification & Write Guards

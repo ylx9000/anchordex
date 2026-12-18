@@ -24,7 +24,7 @@ Pull-based, self-verifying long-term memory stored as plain Markdown cards in yo
 
 1. **Pull on demand instead of prompt bloat**: Search before unfamiliar tasks (`memory_search` or `memory_index`), check `applies_when` / `not_when` / `status`, and re-verify cited paths or line numbers on disk before acting.
 2. **Scoped cards & honest verification**: Every card requires YAML frontmatter + `applies_when` (see [references/card-format.md](./references/card-format.md)). Never invent `verified_at` (`status: draft` omits it); unproven causal explanations must be labeled `deduced, unverified (<date>)`.
-3. **Anchor & write gates**: Run `memory_verify` (`memory-verify.mjs`) on cards with paths, `file:line`, counts, or `superseded_by` links until `0 FAIL`. Broken writes return `isError: true` and stay out of `INDEX.md` and search cache.
+3. **Anchor & write gates**: Run `memory_verify` (`memory-verify.mjs`) on cards with paths, `file:line`, counts, or `superseded_by` links until `0 FAIL`. Failed candidate verification preserves the original file. If MCP reports `committed: true` with an index error, retry the index rebuild alone. Only approved cards can trigger automatic recall.
 4. **Immutable corrections & lifecycle**: Never erase wrong claims—prepend dated blocks via `memory_correct`, retire obsolete cards via `--supersede <new-card>`, and freeze finished projects via `status: archived` (searchable, exempt from 30-day staleness warnings).
 5. **Derived index & clean encoding**: Never hand-edit `00-System/INDEX.md` routes—configure `00-System/routes.json` and rebuild via `memory_index`. Write `.md`/`.json`/`.mjs` as UTF-8 without BOM (`.ps1` on Windows PowerShell 5.1 requires UTF-8 BOM).
 
@@ -44,7 +44,7 @@ Pull-based, self-verifying long-term memory stored as plain Markdown cards in yo
 | MCP Tool | CLI Equivalent (`<SCRIPT_DIR>/...`) | Purpose |
 |---|---|---|
 | `memory_index` | `memory-index.mjs [--init] --write` | Auto-init vault, read `INDEX.md`, rebuild index & hash-isolated cache |
-| `memory_search` | `memory-search.mjs "<query>" [--json] [--limit N]` | Hybrid EN/CJK BM25+IDF search with strict/weak taxonomy |
+| `memory_search` | `memory-search.mjs "<query>" [--json] [--limit N]` | Hybrid EN/CJK field-weighted IDF search with strict/weak taxonomy |
 | `memory_read` | Read `<VAULT>/<rel>` directly | Read card + credibility tier & supersession notice |
 | `memory_write` | Write UTF-8 no-BOM `.md` + `memory-verify.mjs <rel>` + `memory-index.mjs --write` | Atomic card write (`writeFileAtomic`) + anchor gate |
 | `memory_correct` | `memory-correct.mjs <rel> --claim "..." --actual "..." [--verify] [--supersede <new>] --rebuild` | Prepend immutable dated correction or supersede |

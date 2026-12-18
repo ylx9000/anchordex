@@ -98,7 +98,15 @@ AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CL
 本地真相  ─▶ ~/.memory-vault/（writeFileAtomic 原子替换 + 按 Vault 路径哈希隔离缓存）
 ```
 
-所有卡片写入、索引重建、纠错修订与配置文件更新均通过 `writeFileAtomic()` 完成（同目录唯一临时文件 + `renameSync` 及文件锁退避重试），确保多端并发访问时不产生半截文件。
+### 从 1.0 升级
+
+1. 备份 Vault 与客户端配置。使用与首次安装相同的 `--target` 重新运行安装器。安装器会保留已配置的库路径。若各端使用不同的库，请显式指定 `--vault`。将记忆库和技能目录分开放置。
+2. 重启客户端。安装器会重建新版缓存。手动部署时，在设置 `MEMORY_VAULT_DIR` 后运行 `node scripts/cli.mjs index --write`。已有卡片无需转换。手动检索仍可查到草稿与归档卡，自动召回只接收 `approved` 卡片。
+3. 卸载会依据 `.anchordex-files.json` 校验文件摘要，只清理本工具安装且未被修改的文件。无清单的旧版目录和用户新增文件会保留。
+
+默认校验失败时，MCP 保留原文件。若提示 `committed: true` 且索引更新失败，只需重建索引。用 `correct --dry-run` 预演更正。校验报告中的 `checks` 和 `unknown` 用于判断覆盖范围，零失败不能证明每个事实都已核实。
+
+同一本机 Vault 的写入、更正和索引重建通过 `.state/anchordex.lock` 串行化。锁等待上限为 10 秒。进程异常退出后，如持续报告占用，先核对锁中记录的 PID 并确认所有写进程均已停止，再清理遗留锁。外部编辑器和跨机器同步不受这把锁协调。
 
 <details>
 <summary>核心机制详解（轻量索引、弃权门槛、锚点门禁、双时态历史）</summary>
@@ -106,12 +114,12 @@ AgentTurn ─▶ MCP Server（stdio JSON-RPC 2.0）或按 SKILL_DIR 定位的 CL
 ### 1. 轻量索引与按需检索
 
 - **`00-System/INDEX.md`**：维护紧凑的场景路由表与摘要，Agent 在执行陌生任务前先查索引，再按需读取具体卡片正文。
-- **`00-System/INDEX-full.md` 与路径隔离缓存**：生成全量元数据清单及单文件 JSON 检索缓存（`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`），读取前逐卡核对 `statSync` 元数据，原地直接修改卡片时自动失效并重新扫描。
+- **`00-System/INDEX-full.md` 与路径隔离缓存**：生成全量元数据清单及单文件 JSON 检索缓存（`~/.cache/memory-vault/memory-search-cache-<vault-hash>.json`），读取前逐卡核对 `lstatSync` 元数据，原地直接修改卡片时自动失效并重新扫描。
 
 ### 2. 作用域边界与精准弃权
 
 - **作用域声明（`applies_when` / `not_when`）**：每张卡片在 YAML frontmatter 中声明明确适用条件，缺少边界定义或已退役的卡片不进入常规召回。
-- **分层混合检索（`memory-search.mjs`）**：基于中英双语 BM25+IDF，严格区分双向等价别名（`strict`）、单向弱关联（`weak`）与跨领域泛词（`generic`）。
+- **分层混合检索（`memory-search.mjs`）**：基于中英双语 字段加权与平滑 IDF，严格区分双向等价别名（`strict`）、单向弱关联（`weak`）与跨领域泛词（`generic`）。
 - **`PreInvocation` 弃权门槛**：仅在特异度与覆盖度达标时按需注入 `0–3` 张卡片；无关提问静默返回 `{}`，避免向上下文注入噪声。
 
 ### 3. 锚点实测与写前门禁

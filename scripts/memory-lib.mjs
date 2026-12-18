@@ -120,27 +120,6 @@ export function safeResolveRel(rawRel, vaultRoot = VAULT) {
   return { norm, abs: realAbs };
 }
 
-export function collectVaultDirs(vaultRoot = VAULT) {
-  const root = path.resolve(vaultRoot);
-  const dirs = [];
-  if (!fs.existsSync(root)) return dirs;
-  dirs.push('.');
-  const walkDir = (dir) => {
-    let ents = [];
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      if (e.isSymbolicLink() || !e.isDirectory()) continue;
-      if (e.name === '.git' || e.name === '.cache' || e.name === 'node_modules' || e.name === '.state') continue;
-      const abs = path.join(dir, e.name);
-      dirs.push(path.relative(root, abs).replace(/\\/g, '/'));
-      walkDir(abs);
-    }
-  };
-  walkDir(root);
-  dirs.sort();
-  return dirs;
-}
-
 export function writeFileAtomic(targetPath, content) {
   const abs = path.resolve(targetPath);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -167,7 +146,7 @@ export function writeFileAtomic(targetPath, content) {
   }
 }
 
-function readPluginVaultDir() {
+export function readPluginVaultDir() {
   for (const dir of [LIB_DIR, path.resolve(LIB_DIR, '..')]) {
     const cfgPath = path.join(dir, 'plugin-config.json');
     try {
@@ -178,6 +157,23 @@ function readPluginVaultDir() {
     } catch {}
   }
   return '';
+}
+
+export function installedVaults() {
+  const dirs = [
+    path.join(HOME, '.gemini', 'config', 'plugins', 'memory-vault'),
+    ...['claude', 'codex', 'cursor', 'dsh'].map(client => path.join(
+      client === 'claude' && process.env.CLAUDE_CONFIG_DIR ? resolveUserPath(process.env.CLAUDE_CONFIG_DIR) : path.join(HOME, '.' + client),
+      'skills', 'memory-vault')),
+  ];
+  const vaults = new Set();
+  for (const dir of dirs) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'plugin-config.json'), 'utf8'));
+      if (cfg?.vaultDir) vaults.add(resolveUserPath(cfg.vaultDir));
+    } catch {}
+  }
+  return [...vaults];
 }
 
 export const VAULT = resolveUserPath(process.env.MEMORY_VAULT_DIR || readPluginVaultDir() || path.join(HOME, '.memory-vault'));
@@ -359,7 +355,13 @@ export function parseCard(text) {
   return { fm: o, body: String(text).slice(m[0].length), raw: m[0] };
 }
 
+export function latestCorrection(body) {
+  return String(body).match(/^> \*\*[^*]+ CORRECTION\*\*: Claim ".*?" -> Verified "(.*)"\.$/m)?.[1] || '';
+}
+
 export function firstLine(body) {
+  const corrected = latestCorrection(body);
+  if (corrected) return corrected.slice(0, 150);
   let inFence = false;
   for (const line of String(body || '').split(/\r?\n/)) {
     const t = line.trim();
@@ -387,6 +389,25 @@ export function daysSince(iso, nowMs) {
   return Math.floor(((nowMs || Date.now()) - t) / 86400000);
 }
 
+export function checkReplacement(rel, target, root = VAULT) {
+  const seen = new Set([safeResolveRel(rel, root).abs]);
+  while (target) {
+    try {
+      const { norm, abs } = safeResolveRel(target, root);
+      if (!isVaultCard(norm)) return 'Replacement must be a card';
+      if (seen.has(abs)) return 'Circular supersession: ' + norm;
+      seen.add(abs);
+      const { fm } = parseCard(fs.readFileSync(abs, 'utf8'));
+      if (!fm || fm.status === 'reverted') return 'Invalid replacement: ' + norm;
+      if (fm.status !== 'superseded') return '';
+      target = fm.superseded_by;
+    } catch {
+      return 'Invalid or missing replacement: ' + target;
+    }
+  }
+  return 'Missing superseded_by target';
+}
+
 export function auditCard(rel, text, mtimeMs, opts = {}) {
   const staleDays = opts.staleDays || 60;
   const envDays = opts.envDays || 30;
@@ -395,10 +416,9 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
   const base = path.basename(rel);
   const dir = rel.indexOf('/') >= 0 ? rel.split('/')[0] : '(root)';
   const isDaily = DAILY_RE.test(base);
-  const p = parseCard(text);
+  const p = opts.parsed || parseCard(text);
   const fm = p.fm;
   const body = p.body;
-  const scope = body + '\n' + (p.raw || '');
   const flags = [];
 
   const status = (fm && fm.status) ? String(fm.status) : '(missing)';
@@ -411,7 +431,6 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
   const supersededBy = (fm && fm.superseded_by) ? String(fm.superseded_by).trim() : '';
   const supersededAt = (fm && fm.superseded_at) ? String(fm.superseded_at).slice(0, 10) : '';
 
-  const hasProofCmd = RE_PROOF_CMD.test(scope) && RE_PROOF_TXT.test(body);
   const hasProofTxt = RE_PROOF_TXT.test(body);
   const honest = RE_HONEST.test(body);
   const nLine = RE_LINENO.test(body) || RE_LNUM.test(body);
@@ -420,23 +439,18 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
   const hasCorrMark = RE_CORRECTION.test(body);
   const tmpPath = RE_TMP.test(body) && !hasCorrMark && !honest;
   const hasAnchor = nLine || nSess || nNum;
-  const proven = hasProofCmd || hasProofTxt;
+  const proven = !honest && hasProofTxt;
 
   if (!fm) flags.push({ code: 'NOFM', sev: 'red', why: 'Missing YAML frontmatter (invisible to index/search)' });
   if (status === 'superseded') {
-    if (!supersededBy) {
-      flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why: 'status=superseded without superseded_by target' });
-    } else {
-      let targetAbs = '';
-      try {
-        targetAbs = safeResolveRel(supersededBy, vaultRoot).abs;
-      } catch {
-        targetAbs = '';
-      }
-      if (!targetAbs || !fs.existsSync(targetAbs)) {
-        flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why: 'superseded_by target invalid or missing: ' + supersededBy });
-      }
-    }
+    const why = checkReplacement(rel, supersededBy, vaultRoot);
+    if (why) flags.push({ code: 'BROKEN_SUPERSEDE', sev: 'red', why });
+  }
+  if (fm && !['approved', 'archived', 'draft', 'pending', 'superseded', 'reverted'].includes(status)) {
+    flags.push({ code: 'BAD_STATUS', sev: 'warn', why: 'Unknown or missing status' });
+  }
+  if (verifiedAt && (status === 'draft' || Number.isNaN(Date.parse(verifiedAt)))) {
+    flags.push({ code: 'BAD_VERIFICATION', sev: 'warn', why: 'Unexpected or invalid verified_at' });
   }
   if (!isRetired) {
     if (tmpPath && !isDaily) flags.push({ code: 'TMPPATH', sev: 'warn', why: 'References ephemeral temp file without correction/unverified marker' });
@@ -446,7 +460,7 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
       if (nSess && !proven && !honest) flags.push({ code: 'SESSIDUNPROVEN', sev: 'warn', why: 'References session id without verification marker' });
     }
   }
-  if (honest) flags.push({ code: 'HONEST', sev: 'info', why: 'Explicitly marked unverified/deduced (honest downgrade)' });
+  if (honest) flags.push({ code: 'HONEST', sev: 'warn', why: 'Explicitly marked unverified/deduced (honest downgrade)' });
   if (!isDaily && !isRetired && !appliesWhen) {
     flags.push({ code: 'NO_APPLIES_WHEN', sev: 'info', why: 'Missing applies_when field' });
   }
@@ -476,6 +490,18 @@ export function auditCard(rel, text, mtimeMs, opts = {}) {
     desc: firstLine(body), flags, tier,
     hasProof: proven, hasAnchor, honest,
     redCount: red, warnCount: warn,
+  };
+}
+
+export function searchCard(rel, st, parsed, au) {
+  return {
+    rel, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size,
+    kind: String(parsed.fm?.kind || '').trim().toLowerCase(),
+    title: au.title, status: au.status, tier: au.tier, tags: au.tags,
+    isRetired: au.isRetired, isArchived: au.isArchived, updated: au.updated,
+    appliesWhen: au.appliesWhen, notWhen: au.notWhen, verifiedAt: au.verifiedAt,
+    supersededBy: au.supersededBy, snippetBase: au.desc,
+    body: parsed.body.replace(/\r\n/g, '\n'),
   };
 }
 

@@ -43,34 +43,34 @@ if (AS_JSON) {
     writeFileAtomic(dst, jsonText + '\n');
   }
   console.log(jsonText);
-  process.exit(t1.length ? 1 : 0);
-}
-
-const L = [
-  '# Memory Vault Audit Report',
-  '',
-  `> Generated: ${stamp}`,
-  `Cards: ${cards.length} (active ${activeCards.length}, retired ${retiredCards.length}) | Tiers: ★3=${t3.length} ★2=${t2.length} ★1=${t1.length}`,
-  `Coverage (active): applies_when=${cov.applies_when}/${activeCards.length}, verified_at=${cov.verified_at}, evidence=${cov.evidence}`,
-  '',
-];
-if (t1.length) {
-  L.push('## Critical (★1)');
-  for (const c of t1) L.push(`- \`${c.rel}\` [${c.status}] ${c.flags.filter((f) => f.sev === 'red').map((f) => f.code).join('+')}`);
-  L.push('');
-}
-if (t2.length) {
-  L.push(`## Warnings (★2, top ${Math.min(TOP, t2.length)}/${t2.length})`);
-  for (const c of t2.slice(0, TOP)) L.push(`- \`${c.rel}\` ${c.flags.filter((f) => f.sev === 'warn').map((f) => f.code).join('+')}`);
-  L.push('');
-}
-
-const text = L.join('\n');
-if (OUT || WRITE) {
-  const dst = OUT || path.join(CACHE_DIR, 'audit-' + localDay().replace(/-/g, '') + '.md');
-  writeFileAtomic(dst, text);
-  console.log(`AUDIT_WRITTEN: ${dst} (★1=${t1.length} ★2=${t2.length} ★3=${t3.length})`);
+  process.exitCode = t1.length ? 1 : 0;
 } else {
-  console.log(text);
+  const L = [
+    '# Memory Vault Audit Report',
+    '',
+    `> Generated: ${stamp}`,
+    `Cards: ${cards.length} (active ${activeCards.length}, retired ${retiredCards.length}) | Tiers: ★3=${t3.length} ★2=${t2.length} ★1=${t1.length}`,
+    `Coverage (active): applies_when=${cov.applies_when}/${activeCards.length}, verified_at=${cov.verified_at}, evidence=${cov.evidence}`,
+    '',
+  ];
+  if (t1.length) {
+    L.push('## Critical (★1)');
+    for (const c of t1) L.push(`- \`${c.rel}\` [${c.status}] ${c.flags.filter((f) => f.sev === 'red').map((f) => f.code).join('+')}`);
+    L.push('');
+  }
+  if (t2.length) {
+    L.push(`## Warnings (★2, top ${Math.min(TOP, t2.length)}/${t2.length})`);
+    for (const c of t2.slice(0, TOP)) L.push(`- \`${c.rel}\` ${c.flags.filter((f) => f.sev === 'warn').map((f) => f.code).join('+')}`);
+    L.push('');
+  }
+
+  const text = L.join('\n');
+  if (OUT || WRITE) {
+    const dst = OUT || path.join(CACHE_DIR, 'audit-' + localDay().replace(/-/g, '') + '.md');
+    writeFileAtomic(dst, text);
+    console.log(`AUDIT_WRITTEN: ${dst} (★1=${t1.length} ★2=${t2.length} ★3=${t3.length})`);
+  } else {
+    console.log(text);
+  }
+  process.exitCode = t1.length ? 1 : 0;
 }
-process.exit(t1.length ? 1 : 0);

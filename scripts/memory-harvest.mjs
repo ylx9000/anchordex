@@ -287,7 +287,8 @@ if (CLIENT === 'all' || CLIENT === 'codex') {
         curTools++;
       } else if (r.type === 'response_item' && r.payload?.type === 'function_call_output') {
         const outStr = flat(r.payload.output);
-        if (/Process exited with code [1-9]\d*|command timed out|Error:|Exception/i.test(outStr)) {
+        const exit = outStr.match(/^Process exited with code (-?\d+)\b/im);
+        if (exit ? Number(exit[1]) !== 0 : /command timed out|Error:|Exception/i.test(outStr)) {
           curFail++;
           const cleaned = outStr.replace(/\s+/g, ' ').trim().slice(0, 120);
           if (cleaned) errTexts[cleaned] = (errTexts[cleaned] || 0) + 1;
@@ -410,27 +411,26 @@ if (AS_JSON) {
     ...(warnings.length ? { warnings } : {}),
     sessions: sliced,
   }, null, 1));
-  process.exit(0);
-}
-
-const outLines = [
-  `# Session Harvest Candidates (last ${DAYS}d, client=${CLIENT}, minScore=${MIN})`,
-  '',
-  ...(warnings.length ? warnings.map((w) => `> Warning: ${w}`).concat(['']) : []),
-  `Found ${sliced.length} candidate sessions.`,
-  '',
-];
-for (const r of sliced) {
-  outLines.push(`## [${r.client.toUpperCase()} | score=${r.score}] ${r.title}`);
-  outLines.push(`- id: ${r.id} | mtime: ${r.mtime}`);
-  if (r.covered?.length) outLines.push(`- Potentially covered by: ${r.covered.join(', ')}`);
-  outLines.push(`- corrections=${r.corrections}, failTurns=${r.failTurns}, repeatErrs=${r.repeatErrs}, praises=${r.praises}`);
-  outLines.push('');
-}
-const text = outLines.join('\n');
-if (OUT) {
-  writeFileAtomic(OUT, text);
-  console.log(`HARVEST_WRITTEN: ${OUT} (${sliced.length} sessions)`);
 } else {
-  console.log(text);
+  const outLines = [
+    `# Session Harvest Candidates (last ${DAYS}d, client=${CLIENT}, minScore=${MIN})`,
+    '',
+    ...(warnings.length ? warnings.map((w) => `> Warning: ${w}`).concat(['']) : []),
+    `Found ${sliced.length} candidate sessions.`,
+    '',
+  ];
+  for (const r of sliced) {
+    outLines.push(`## [${r.client.toUpperCase()} | score=${r.score}] ${r.title}`);
+    outLines.push(`- id: ${r.id} | mtime: ${r.mtime}`);
+    if (r.covered?.length) outLines.push(`- Potentially covered by: ${r.covered.join(', ')}`);
+    outLines.push(`- corrections=${r.corrections}, failTurns=${r.failTurns}, repeatErrs=${r.repeatErrs}, praises=${r.praises}`);
+    outLines.push('');
+  }
+  const text = outLines.join('\n');
+  if (OUT) {
+    writeFileAtomic(OUT, text);
+    console.log(`HARVEST_WRITTEN: ${OUT} (${sliced.length} sessions)`);
+  } else {
+    console.log(text);
+  }
 }

@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     runs-on: ${{ matrix.os }}
     defaults:
@@ -37,6 +37,9 @@ jobs:
 
       - name: Run search precision and abstention eval
         run: npm run test:eval
+
+      - name: Verify offline npm package and entrypoints
+        run: npm run test:package
 
       - name: Dry-run cross-client installer and status
         run: |

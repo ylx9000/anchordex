@@ -2,6 +2,21 @@
 
 All notable changes to AnchorDex are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v1.1.0] - 2026-12-18
+
+### Changes
+
+- Validate MCP candidates and corrections before committing. Preserve existing cards on failure, distinguish committed writes from pending index rebuilds, and serialize cooperating local writers.
+- Check both ends of line ranges, absolute workspace paths, card counts and supersession chains. Preserve draft status and surface the latest correction.
+- Restrict automatic recall to approved cards. Improve short Chinese exclusions and numeric identifiers, preserve code casing and generate snippets only for the requested results.
+- Track concurrent hook edits independently, parse Git paths including nested vaults and Chinese names, batch verification and retain events after a failed rebuild.
+- Reject unknown installer flags, support correction previews with `--dry-run`, retain configured vaults, preserve quoted TOML sections and uninstall only unchanged managed files.
+- Drain large JSON responses before exit, isolate tests from existing hook state and include the ignore template in the npm archive.
+
+### Upgrade
+
+Reinstall using the same target and restart clients. For standalone deployments rebuild the cache with `node scripts/cli.mjs index --write` after selecting the vault. Keep vault and installation directories separate. See the README for recovery guidance.
+
 ## [v1.0.0] - 2026-12-01
 
 First General Availability (GA) release of **AnchorDex**, consolidating the `v1.0.0-beta.2` security hardening with MCP `2025-11-25` protocol negotiation, official Tool Annotations, writer-preferring RWLock concurrency, in-process search acceleration, and native cross-client Hooks support.

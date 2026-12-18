@@ -4,11 +4,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { VAULT, walk, parseCard, isVaultCard, safeResolveRel, parseIntParam } from './memory-lib.mjs';
+import { isMainModule, checkReplacement, VAULT, walk, parseCard, isVaultCard, safeResolveRel, parseIntParam } from './memory-lib.mjs';
 
 const HOME = os.homedir();
 const INDEXF = path.join(VAULT, '00-System', 'INDEX.md');
-const ARGV = process.argv.slice(2);
+const ARGV = isMainModule(import.meta.url) ? process.argv.slice(2) : [];
 let AS_JSON = false;
 let ALL = false;
 let VERBOSE = false;
@@ -51,22 +51,30 @@ function lineAt(body, idx) {
   return { line: tail.replace(/\r$/, ''), no, col: Math.min(idx - start, tail.replace(/\r$/, '').length) };
 }
 
-function correctionCovered(body, anchorText, liveNumber) {
-  const lines = body.split(/\r?\n/);
-  if (!anchorText || liveNumber) return '';
-  const isNum = /^\d+$/.test(anchorText);
-  const numRe = isNum
-    ? new RegExp('(?:^|[^0-9])' + anchorText.replace(/(\d)(?=(\d{3})+$)/g, '$1,?') + '(?:[^0-9]|$)')
-    : null;
-  for (let i = 0; i < lines.length; i++) {
-    if (!/(实测更正|CORRECTION)/.test(lines[i])) continue;
-    let e = i;
-    while (e + 1 < lines.length && /^\s{0,3}>/.test(lines[e + 1])) e++;
-    const blk = lines.slice(i, e + 1).join('\n');
-    if (isNum) { if (numRe.test(blk)) return 'correction block'; }
-    else if (blk.indexOf(anchorText) >= 0) return 'correction block';
+// Only the original claim is historical. Always check the replacement.
+function currentBody(body) {
+  const claims = new Set();
+  const current = [];
+  const original = [];
+  for (const line of body.split(/\r?\n/)) {
+    const match = line.match(/^> \*\*[^*]+ CORRECTION\*\*: Claim "(.*?)" -> Verified "(.*)"\.$/);
+    if (!match) {
+      if (!line.startsWith('> Verification cmd:')) original.push(line);
+      continue;
+    }
+    // Newest first. A later correction can replace a previous replacement.
+    if (!claims.has(match[1]) && !claims.has(match[2])) current.push(match[2]);
+    claims.add(match[1]);
   }
-  return '';
+  if (!claims.size) return body;
+  let remaining = original.join('\n');
+  for (const claim of claims) {
+    if (!claim) continue;
+    const escaped = claim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // An old line number must not hide a longer number or a different range.
+    remaining = remaining.replace(new RegExp('(?<![\\w/.-])' + escaped + '(?![\\w/:-])', 'g'), '');
+  }
+  return [...current, remaining].join('\n\n');
 }
 
 const expandPath = (p) => {
@@ -90,10 +98,11 @@ function isFsPath(raw) {
     return driveOk[d] ? 'ok' : 'nodrive';
   }
   if (/^\\\\/.test(r)) return 'notlocal';
-  if (/^~|^\/(?:Users|home|etc|opt|usr|var)\//i.test(String(raw).trim())) return 'ok';
+  if (path.isAbsolute(r)) return 'ok';
   return 'notlocal';
 }
 const existsCache = new Map();
+const lineCounts = new Map();
 const exists = (p) => {
   if (existsCache.has(p)) return existsCache.get(p);
   let ok = false;
@@ -103,13 +112,9 @@ const exists = (p) => {
 };
 
 function paraCtx(body, idx) {
-  const before = body.slice(0, idx);
-  const after = body.slice(idx);
-  const mb = before.match(/[\s\S]*?(?:\r?\n\r?\n)(?!.*\r?\n\r?\n)/);
-  const ma = after.match(/\r?\n\r?\n/);
-  const s = mb ? mb.index + mb[0].length : 0;
-  const e = ma ? idx + ma.index : body.length;
-  return body.slice(s, e);
+  const start = body.lastIndexOf('\n\n', idx);
+  const end = body.indexOf('\n\n', idx);
+  return body.slice(start < 0 ? 0 : start + 2, end < 0 ? undefined : end);
 }
 
 let vaultIdx = null;
@@ -134,7 +139,7 @@ function findFile(raw) {
   }
   const ex0 = expandPath(r);
   if (/^[A-Za-z]:/.test(ex0) && !/%[A-Za-z_][A-Za-z0-9_]*%|\$env:/i.test(ex0)) return { kind: 'missing' };
-  if (/^(~|\$env:|%USERPROFILE%|\/(?:Users|home|etc|opt|usr|var)\/|[A-Za-z]:)/.test(r)) return { kind: 'missing' };
+  if (path.isAbsolute(ex0) || /^(~|\$env:|%USERPROFILE%|\/(?:Users|home|etc|opt|usr|var)\/|[A-Za-z]:)/.test(r)) return { kind: 'missing' };
   return { kind: /[\\/]/.test(r) ? 'relative' : 'bare' };
 }
 
@@ -149,33 +154,25 @@ function liveFacts(filesList = null) {
   };
 }
 
-function verifyCard(rel, facts) {
+function verifyCard(rel, facts, candidate) {
   const { norm, abs } = safeResolveRel(rel);
   rel = norm;
-  const text = read(abs);
+  const text = candidate ?? read(abs);
   if (text === null) return { rel, fail: [{ kind: 'path', msg: 'Card not readable: ' + abs }], info: [], unknown: 0, checks: 0 };
   const p = parseCard(text);
   const fm = p.fm || {};
-  const body = p.body;
+  const body = currentBody(p.body.replace(/\r\n/g, '\n'));
   const fail = [], info = [];
   let unknown = 0, checks = 0;
 
   const isRetired = (fm.status === 'superseded' || fm.status === 'reverted');
   if (fm.status === 'superseded') {
     checks++;
-    const sup = String(fm.superseded_by || '').trim();
-    if (!sup) {
-      fail.push({ kind: 'supersede', msg: 'status=superseded missing superseded_by', fix: 'Add superseded_by: <active-card-rel>', anchor: 'superseded_by', idx: 0, permanent: true });
-    } else {
-      let supAbs = '';
-      try { supAbs = safeResolveRel(sup).abs; } catch {}
-      if (!supAbs || !exists(supAbs)) {
-        fail.push({ kind: 'supersede', msg: 'superseded_by target does not exist: ' + sup, fix: 'Point superseded_by to an existing active card', anchor: sup, idx: 0, permanent: true });
-      }
-    }
+    const problem = checkReplacement(rel, fm.superseded_by);
+    if (problem) fail.push({ kind: 'supersede', msg: problem, permanent: true });
   }
 
-  if (!/^applies_when\s*:/m.test(text) && !isRetired) {
+  if (!String(fm.applies_when || '').trim() && !isRetired) {
     info.push({ kind: 'scope', msg: 'Missing applies_when field' });
   }
 
@@ -191,7 +188,8 @@ function verifyCard(rel, facts) {
   const RE_FL = /([\w.\-\/\\]+\.(?:md|mjs|cjs|js|ts|json|ya?ml|ps1|py|go|rs|sh|cfg|txt|log|ini))\s*[:：]\s*(\d+)(?:\s*[-–~至]\s*(\d+))?/g;
   while ((m = RE_FL.exec(body))) {
     const raw = m[1], s = Number(m[2]);
-    const flKey = raw + ':' + s; if (seenFl[flKey]) continue; seenFl[flKey] = 1;
+    const end = m[3] ? Number(m[3]) : s;
+    const flKey = raw + ':' + s + '-' + end; if (seenFl[flKey]) continue; seenFl[flKey] = 1;
     if (isPlaceholder(raw)) { unknown++; continue; }
     checks++;
     const why = noted(m.index);
@@ -202,17 +200,21 @@ function verifyCard(rel, facts) {
       else fail.push({ kind: 'file', msg: `${raw} not found on disk`, fix: 'Fix path or mark historical/unverified', anchor: raw, idx: m.index });
       continue;
     }
-    const ft = read(f.file); if (ft === null) { unknown++; continue; }
-    const n = lineCount(ft);
-    if (s > n) {
-      const bare = !/[\\/]/.test(raw);
-      if (why || bare) info.push({ kind: 'line', msg: `${raw}:${s} out of range (actual ${n} lines)` });
-      else fail.push({ kind: 'line', msg: `${raw}:${s} out of range (actual ${n} lines)`, fix: 'Update line number or cite heading', anchor: raw, idx: m.index });
+    if (!lineCounts.has(f.file)) {
+      const ft = read(f.file);
+      lineCounts.set(f.file, ft === null ? null : lineCount(ft));
+    }
+    const n = lineCounts.get(f.file);
+    if (n === null) { unknown++; continue; }
+    if (s < 1 || end < s || end > n) {
+      const msg = `${m[0]} out of range (actual ${n} lines)`;
+      if (why) info.push({ kind: 'line', msg });
+      else fail.push({ kind: 'line', msg, fix: 'Update line number or cite heading', anchor: m[0], idx: m.index });
     } else if (VERBOSE) info.push({ kind: 'line', msg: `${raw}:${s}/${n} ok` });
   }
 
   // 2) Explicit local filesystem paths
-  const P_START = /(~[\\/]|\$env:[A-Za-z_]+[\\/]|%[A-Za-z_]+%[\\/]|[A-Za-z]:[\\/]|\/(?:Users|home)\/[\w.-]+[\\/])/g;
+  const P_START = /(~[\\/]|\$env:[A-Za-z_]+[\\/]|%[A-Za-z_]+%[\\/]|[A-Za-z]:[\\/]|(?<![\w.:/])\/(?=[\w.-]+\/))/g;
   const HARD_STOP = /["'\u0060;|\]}\r\n]/;
   function longRaw(start) {
     let end = start;
@@ -269,7 +271,7 @@ function verifyCard(rel, facts) {
       if (isFsPath(c) !== 'ok') continue;
       try { fs.accessSync(expandPath(c)); hit = c; break; } catch {}
     }
-    const report = hit || stripTail(cands[0]) || cands[0];
+    const report = hit || cands[0] || '';
     if (report.length < 5 || isPlaceholder(report)) continue;
     if (/(^|[\\/])Temp([\\/]|$)/i.test(report) || /(^|[\\/])Temp([\\/]|$)/i.test(expandPath(report))) continue;
     if (isOutputArg(m.index) || seenP[report]) continue;
@@ -284,12 +286,13 @@ function verifyCard(rel, facts) {
 
   // 3) Live card count assertions
   const SNAP_AFTER = /^[^\n]{0,20}?(当时|快照|旧值|原先|旧记|改前|当日|不是现状|非现状|snapshot|as of)/i;
-  const reCards = /知识卡\s*(\d[\d,]{1,4})\s*张|(\d[\d,]{1,4})\s*张知识卡|\b(\d[\d,]{1,4})\s+vault\s+cards\b/gi;
+  const reCards = /知识卡\s*(\d(?:[\d,]*\d)?)\s*张|(\d(?:[\d,]*\d)?)\s*张知识卡|\b(\d(?:[\d,]*\d)?)\s+vault\s+cards\b/gi;
   let mc;
   const seenCnt = Object.create(null);
   while ((mc = reCards.exec(body))) {
     const v = num(mc[1] || mc[2] || mc[3]);
-    if (seenCnt[v]++) continue;
+    if (seenCnt[v]) continue;
+    seenCnt[v] = true;
     checks++;
     if (v !== facts.vault.cards) {
       const { line, col } = lineAt(body, mc.index);
@@ -307,49 +310,75 @@ function verifyCard(rel, facts) {
       info.push({ kind: f.kind, msg: f.msg + ' (retired card)' });
       continue;
     }
-    const why = f.permanent ? '' : correctionCovered(body, f.anchor || '', f.live);
-    if (why) info.push({ kind: f.kind, msg: f.msg + ` (downgraded: ${why})` });
-    else kept.push(f);
+    kept.push(f);
   }
   return { rel, fail: kept, info, unknown, checks };
 }
 
-const allWalked = ALL ? walk(VAULT, []) : null;
-const facts = liveFacts(allWalked);
-const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
-const listCards = () => (allWalked || walk(VAULT, [])).map((f) => path.relative(VAULT, f).replace(/\\/g, '/')).filter(isVaultCard);
+function resetChecks() {
+  existsCache.clear();
+  lineCounts.clear();
+  vaultIdx = null;
+}
 
-if (ALL) {
-  const rels = listCards();
-  const results = rels.map((r) => verifyCard(r, facts));
-  const withFail = results.filter((r) => r.fail.length > 0);
+export function verifyCandidate(rel, text) {
+  resetChecks();
+  const facts = liveFacts();
+  if (!fs.existsSync(safeResolveRel(rel).abs)) facts.vault.cards++;
+  return verifyCard(rel, facts, text);
+}
+
+export function verifyTargets(rels) {
+  resetChecks();
+  const facts = liveFacts();
+  return rels.map(rel => verifyCard(rel, facts));
+}
+
+function main() {
+  const allWalked = ALL ? walk(VAULT, []) : null;
+  const facts = liveFacts(allWalked);
+  const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const listCards = () => (allWalked || walk(VAULT, [])).map((f) => path.relative(VAULT, f).replace(/\\/g, '/')).filter(isVaultCard);
+
+  if (ALL) {
+    const rels = listCards();
+    const results = rels.map((r) => verifyCard(r, facts));
+    const withFail = results.filter((r) => r.fail.length > 0);
+    if (AS_JSON) {
+      console.log(JSON.stringify({
+        generatedAt: stamp, scanned: rels.length, failed: withFail.length,
+        checks: results.reduce((n, r) => n + r.checks, 0),
+        unknown: results.reduce((n, r) => n + r.unknown, 0),
+        facts, cards: withFail.map(({ rel, fail }) => ({ rel, fail })),
+      }, null, 1));
+      return withFail.length ? 1 : 0;
+    }
+    console.log(`Memory Verify (--all): scanned=${rels.length}, failed=${withFail.length}`);
+    for (const r of withFail.slice(0, LIMIT)) {
+      console.log(`- FAIL ${r.rel}: ${r.fail.map((f) => f.msg).join(' | ')}`);
+    }
+    return withFail.length ? 1 : 0;
+  }
+
+  if (!TARGET) {
+    console.log('Usage: node memory-verify.mjs <card-rel-path> [--verbose] [--json] | --all [--strict] [--json]');
+    return 2;
+  }
+
+  let one;
+  try {
+    one = verifyCard(TARGET, facts);
+  } catch (e) {
+    console.error(e.message || String(e));
+    return 2;
+  }
   if (AS_JSON) {
-    console.log(JSON.stringify({ generatedAt: stamp, scanned: rels.length, failed: withFail.length, facts, cards: withFail.map((r) => ({ rel: r.rel, fail: r.fail })) }, null, 1));
-    process.exit(withFail.length ? 1 : 0);
+    console.log(JSON.stringify(one, null, 1));
+    return one.fail.length ? 1 : 0;
   }
-  console.log(`Memory Verify (--all): scanned=${rels.length}, failed=${withFail.length}`);
-  for (const r of withFail.slice(0, LIMIT)) {
-    console.log(`- FAIL ${r.rel}: ${r.fail.map((f) => f.msg).join(' | ')}`);
-  }
-  process.exit(withFail.length ? 1 : 0);
+  console.log(`=== Verify: ${one.rel} (checks=${one.checks}, fail=${one.fail.length}, info=${one.info.length}) ===`);
+  for (const f of one.fail) console.log(`  FAIL [${f.kind}] ${f.msg}`);
+  return one.fail.length ? 1 : 0;
 }
 
-if (!TARGET) {
-  console.log('Usage: node memory-verify.mjs <card-rel-path> [--verbose] [--json] | --all [--strict] [--json]');
-  process.exit(2);
-}
-
-let one;
-try {
-  one = verifyCard(TARGET, facts);
-} catch (e) {
-  console.error(e.message || String(e));
-  process.exit(2);
-}
-if (AS_JSON) {
-  console.log(JSON.stringify(one, null, 1));
-  process.exit(one.fail.length ? 1 : 0);
-}
-console.log(`=== Verify: ${one.rel} (checks=${one.checks}, fail=${one.fail.length}, info=${one.info.length}) ===`);
-for (const f of one.fail) console.log(`  FAIL [${f.kind}] ${f.msg}`);
-process.exit(one.fail.length ? 1 : 0);
+if (isMainModule(import.meta.url)) process.exitCode = main();

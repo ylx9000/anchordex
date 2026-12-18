@@ -14,8 +14,14 @@ const VAULT = path.join(TMP_ROOT, 'vault');
 const CACHE_DIR = path.join(TMP_ROOT, 'cache');
 const BACKUP_DIR = path.join(TMP_ROOT, 'backups');
 
+delete process.env.MEMORY_VAULT_CACHE_FILE;
+delete process.env.CLAUDE_CONFIG_DIR;
+const testHome = path.join(TMP_ROOT, 'test-home');
+fs.mkdirSync(testHome);
 const TEST_ENV = {
   ...process.env,
+  HOME: testHome, USERPROFILE: testHome,
+  MEMORY_VAULT_STATE_DIR: path.join(TMP_ROOT, 'state'),
   MEMORY_VAULT_DIR: VAULT,
   MEMORY_VAULT_CACHE_DIR: CACHE_DIR,
   MEMORY_VAULT_BACKUP_DIR: BACKUP_DIR,
@@ -62,6 +68,14 @@ class McpClient {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.closed = new Promise(resolve => this.proc.once('close', code => {
+      for (const request of this.pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error(`MCP exited before responding (code ${code})`));
+      }
+      this.pending.clear();
+      resolve();
+    }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => {
       this.buf += chunk;
@@ -73,6 +87,7 @@ class McpClient {
         const msg = JSON.parse(line);
         const p = this.pending.get(msg.id);
         if (p) {
+          clearTimeout(p.timer);
           this.pending.delete(msg.id);
           if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
           else p.resolve(msg.result);
@@ -83,7 +98,12 @@ class McpClient {
   request(method, params = {}) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.proc.kill();
+        reject(new Error('MCP request timed out: ' + method));
+      }, 60000);
+      this.pending.set(id, { resolve, reject, timer });
       this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
@@ -97,7 +117,7 @@ class McpClient {
   }
   close() {
     this.proc.stdin.end();
-    return new Promise((resolve) => this.proc.on('exit', resolve));
+    return this.closed;
   }
 }
 
@@ -134,7 +154,7 @@ async function main() {
     // Direct git-bypass write without PostToolUse -> Stop must block twice if unfixed
     const dNow = new Date();
     const today = dNow.getFullYear() + '-' + String(dNow.getMonth() + 1).padStart(2, '0') + '-' + String(dNow.getDate()).padStart(2, '0');
-    const badRel = '08-Mistakes/_git-bypass-bad.md';
+    const badRel = '08-Mistakes/中文 git-bypass-bad.md';
     const badAbs = path.join(VAULT, badRel.replace(/\//g, path.sep));
     fs.writeFileSync(badAbs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(`---\nkind: mistake\ntitle: Bad\ntags: [t]\nstatus: approved\ncreated: ${today}\nupdated: ${today}\n---\n\nBody.\n`, 'utf8')]));
 
@@ -191,6 +211,10 @@ async function main() {
       const badBody = JSON.parse(badWrite.content[0].text);
       assert.equal(badBody.ok, false);
       assert.equal(badBody.verifyPassed, false);
+      assert.equal(badBody.committed, false);
+      assert.ok(!fs.existsSync(path.join(VAULT, badBody.rel)));
+      const absent = await client.callTool('memory_search', { query: 'Broken Anchor' });
+      assert.ok(!absent.results.some(hit => hit.rel === badBody.rel));
       assert.equal(badBody.index?.skipped, true);
       assert.ok(!fs.readFileSync(path.join(VAULT, '00-System', 'INDEX-full.md'), 'utf8').includes('_fail-verify.md'));
 
@@ -202,12 +226,26 @@ async function main() {
         title: 'Good Scoped Card',
         tags: ['test', 'verify'],
         applies_when: 'Testing valid card creation without fabricated verified_at',
-        body: `Verified script path: \`${goodFile}\` (tested locally).\n\nLegacy claim: 999.`,
+        body: `Verified script path: \`${goodFile}\` (tested locally). See scripts/memory-verify.mjs:1.\n\nLegacy claim: 999.`,
       });
       assert.equal(okWr.ok, true);
       assert.equal(okWr.verifyPassed, true);
+      assert.ok(okWr.verify.checks > 0, 'Valid anchor actually checked');
+      assert.ok(!fs.readFileSync(path.join(VAULT, '00-System/INDEX-full.md'), 'utf8').includes(badBody.rel));
       const goodAbs = path.join(VAULT, '08-Mistakes', '_good-card.md');
       assert.ok(!/^verified_at:/m.test(fs.readFileSync(goodAbs, 'utf8')), 'omitted verified_at is not fabricated');
+
+      const before = fs.readFileSync(goodAbs);
+      const overwrite = await client.request('tools/call', {
+        name: 'memory_write',
+        arguments: { rel: okWr.rel, kind: 'mistake', title: 'Rejected', tags: ['write'],
+          applies_when: 'Testing overwrite rejection', body: 'There are 999 vault cards.', overwrite: true },
+      });
+      assert.equal(overwrite.isError, true);
+      assert.equal(JSON.parse(overwrite.content[0].text).committed, false);
+      assert.deepEqual(fs.readFileSync(goodAbs), before, 'Rejected overwrite must preserve the original');
+      const invalidSearch = await client.request('tools/call', { name: 'memory_search', arguments: {} });
+      assert.equal(invalidSearch.isError, true);
 
       const draftWr = await client.callTool('memory_write', {
         rel: '08-Mistakes/_draft-card.md',
@@ -221,6 +259,13 @@ async function main() {
       });
       assert.equal(draftWr.ok, true);
       assert.ok(!/^verified_at:/m.test(fs.readFileSync(path.join(VAULT, '08-Mistakes', '_draft-card.md'), 'utf8')));
+
+      await client.callTool('memory_correct', {
+        rel: draftWr.rel, claim: 'legacy', actual: 'updated', verify: true,
+      });
+      assert.doesNotMatch(fs.readFileSync(path.join(VAULT, draftWr.rel), 'utf8'), /^verified_at:/m);
+      const draftSearch = await client.callTool('memory_search', { query: 'Draft Card' });
+      assert.equal(draftSearch.results.find(r => r.rel === draftWr.rel).autoRecall, false);
 
       // Correction + supersede + read notice
       const corr = await client.callTool('memory_correct', {
@@ -249,6 +294,19 @@ async function main() {
       const verifyRes = await client.callTool('memory_verify', { rel: '08-Mistakes/_good-card.md', audit: true });
       assert.equal(verifyRes.exitCode, 0);
       assert.equal(verifyRes.audit.tiers.star1, 0);
+
+      // The in-process RW lock cannot coordinate independent servers.
+      const second = new McpClient();
+      try {
+        await second.request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'other', version: '1' } });
+        second.notify('notifications/initialized');
+        await Promise.all([client, second].map((server, i) => server.callTool('memory_correct', {
+          rel: okWr.rel, claim: 'old' + i, actual: 'concurrent-result-' + i,
+        })));
+        for (const i of [0, 1]) assert.ok(fs.readFileSync(goodAbs, 'utf8').includes('concurrent-result-' + i));
+      } finally {
+        await second.close();
+      }
 
       const harvestRes = await client.callTool('memory_harvest', { days: 1, client: 'claude', limit: 5 });
       assert.ok(Array.isArray(harvestRes.sessions));
@@ -637,7 +695,7 @@ async function main() {
     assert.ok(hSess.repeatErrs >= 1, 'Antigravity repeated GENERIC failures captured in repeatErrs');
 
     // 13. Hook Stop partial-failure baseline retention & default conversationId fallback
-    const hookStateDir = path.join(REPO_ROOT, '.state');
+    const hookStateDir = TEST_ENV.MEMORY_VAULT_STATE_DIR;
     const convPartial = 'partial-conv-1';
     runHook('scripts/hook-session-start.mjs', { conversationId: convPartial, hookEventName: 'SessionStart' });
     const partialCleanRel = '08-Mistakes/_partial-clean.md';
@@ -690,7 +748,7 @@ async function main() {
     const supTargetRel = '08-Mistakes/_sup-target.md';
     fs.writeFileSync(path.join(VAULT, noFmRel.replace(/\//g, path.sep)), '# Legacy Note\n\nPlain markdown note without frontmatter.\n', 'utf8');
     fs.writeFileSync(path.join(VAULT, supTargetRel.replace(/\//g, path.sep)), `---\nkind: mistake\ntitle: Sup Target\ntags: [t]\nstatus: approved\ncreated: ${today}\nupdated: ${today}\napplies_when: Replacement target\n---\n\nTarget.\n`, 'utf8');
-    runScript('scripts/memory-correct.mjs', ['--rel', noFmRel, '--note', 'Superseded note', '--supersede', supTargetRel, '--cmd', 'node -e "console.log(`ok`)"']);
+    runScript('scripts/memory-correct.mjs', [noFmRel, '--supersede', supTargetRel, '--cmd', 'node -e "console.log(`ok`)"']);
     const correctedNoFm = fs.readFileSync(path.join(VAULT, noFmRel.replace(/\//g, path.sep)), 'utf8');
     assert.ok(correctedNoFm.startsWith('---\n'), 'memory-correct creates YAML frontmatter when missing');
     assert.ok(correctedNoFm.includes('status: superseded'), 'memory-correct sets status: superseded in created frontmatter');
@@ -1187,8 +1245,6 @@ async function main() {
 
     console.log('ALL TEST SUITE CHECKS PASSED ✓');
   } finally {
-    // Clean up plugin .state files written during test if any, plus TMP_ROOT
-    try { fs.rmSync(path.join(REPO_ROOT, '.state'), { recursive: true, force: true }); } catch {}
     try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }); } catch {}
   }
 }

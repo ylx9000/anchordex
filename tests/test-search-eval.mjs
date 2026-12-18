@@ -13,6 +13,7 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mv-eval-'));
 const VAULT = path.join(TMP, 'vault');
 const CACHE_DIR = path.join(TMP, 'cache');
 
+delete process.env.MEMORY_VAULT_CACHE_FILE;
 process.env.MEMORY_VAULT_DIR = VAULT;
 process.env.MEMORY_VAULT_CACHE_DIR = CACHE_DIR;
 

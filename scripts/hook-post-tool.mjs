@@ -1,13 +1,10 @@
 #!/usr/bin/env node
 // hook-post-tool.mjs — Strips UTF-8 BOM from direct vault edits and records touched cards for Stop verification
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { STATE_DIR } from './hook-state.mjs';
 import { VAULT, isVaultCard, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(HERE, '..');
-const STATE_DIR = path.join(PLUGIN_ROOT, '.state');
 
 const outEmpty = () => process.stdout.write('{}');
 
@@ -41,12 +38,9 @@ async function main() {
   if (isVaultCard(rel)) {
     const convId = normalizeConvId(input.conversationId || input.session_id);
     try {
-      const stateFile = path.join(STATE_DIR, `${convId}.json`);
-      let touched = [];
-      try { touched = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
-      if (!Array.isArray(touched)) touched = [];
-      if (!touched.includes(rel)) touched.push(rel);
-      writeFileAtomic(stateFile, JSON.stringify(touched));
+      // One file per event prevents read/modify/write races between parallel tools.
+      const event = path.join(STATE_DIR, 'pending', convId, randomUUID() + '.json');
+      writeFileAtomic(event, JSON.stringify(rel));
     } catch {}
   }
 

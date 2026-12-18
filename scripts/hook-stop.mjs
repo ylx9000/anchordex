@@ -4,11 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { VAULT, isVaultCard, parseCard, localDay, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
+import { STATE_DIR, dirtyCards } from './hook-state.mjs';
+import { verifyTargets } from './memory-verify.mjs';
+import { VAULT, isVaultCard, parseCard, normalizeConvId, safeResolveRel, writeFileAtomic } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(HERE, '..');
-const STATE_DIR = path.join(PLUGIN_ROOT, '.state');
 
 const allowStop = () => process.stdout.write('{}');
 
@@ -20,7 +20,7 @@ function parseBaseline(raw) {
   return { startedAt: 0, files: raw };
 }
 
-function probeGitNewOrChanged(convId, postToolSet) {
+function probeGitNewOrChanged(convId) {
   const found = [];
   if (!convId) return { found, baseFile: '', baseline: null, currentDirty: null };
   const baseFile = path.join(STATE_DIR, `base-${convId}.json`);
@@ -29,34 +29,9 @@ function probeGitNewOrChanged(convId, postToolSet) {
   const baseline = parseBaseline(rawBase);
   if (!baseline) return { found, baseFile, baseline: null, currentDirty: null };
 
-  const currentDirty = Object.create(null);
-  try {
-    const out = execFileSync('git', ['-C', VAULT, 'status', '--porcelain', '-uall'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    for (const line of out.split(/\r?\n/)) {
-      if (!line || line.length < 4) continue;
-      let rel = line.slice(3).trim();
-      if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
-      rel = rel.replace(/^"|"$/g, '').replace(/\\/g, '/');
-      if (!isVaultCard(rel)) continue;
-      let abs;
-      try { ({ abs } = safeResolveRel(rel, VAULT)); } catch { continue; }
-      let mtimeMs = 0;
-      try { mtimeMs = fs.statSync(abs).mtimeMs; } catch { continue; }
-      currentDirty[rel] = mtimeMs;
-
-      const hasPrev = Object.prototype.hasOwnProperty.call(baseline.files, rel);
-      const changed = !hasPrev || Math.abs(mtimeMs - Number(baseline.files[rel] || 0)) > 5;
-      if (!changed) continue;
-      if (!postToolSet.has(rel) && baseline.startedAt > 0 && mtimeMs < baseline.startedAt - 1000) continue;
-      found.push(rel);
-    }
-  } catch {
-    return { found, baseFile, baseline, currentDirty: null };
+  const currentDirty = dirtyCards();
+  for (const rel of new Set([...Object.keys(baseline.files), ...Object.keys(currentDirty)])) {
+    if (currentDirty[rel] !== baseline.files[rel]) found.push(rel);
   }
   return { found, baseFile, baseline, currentDirty };
 }
@@ -89,12 +64,19 @@ async function main() {
   }
   if (!Array.isArray(postToolTouched)) postToolTouched = [];
 
+  const pendingDir = path.join(STATE_DIR, 'pending', convId);
+  const events = fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir)
+    .filter(name => name.endsWith('.json')).map(name => path.join(pendingDir, name)) : [];
   const postToolSet = new Set(postToolTouched);
-  const gitProbe = probeGitNewOrChanged(convId, postToolSet);
+  for (const event of events) postToolSet.add(JSON.parse(fs.readFileSync(event, 'utf8')));
+  let gitProbe;
+  try { gitProbe = probeGitNewOrChanged(convId); } catch {
+    gitProbe = { found: [], currentDirty: null };
+  }
   const gitChanged = gitProbe.found;
   const gitOnlySet = new Set(gitChanged.filter((r) => !postToolSet.has(r)));
 
-  const touched = [...postToolTouched];
+  const touched = [...postToolSet];
   for (const r of gitChanged) if (!touched.includes(r)) touched.push(r);
 
   if (touched.length === 0) {
@@ -122,8 +104,7 @@ async function main() {
 
   const issues = [];
   const issueRels = new Set();
-  const today = localDay();
-  const verifyTargets = [];
+  const targets = [];
   const srcTag = (rel) => (gitOnlySet.has(rel) ? ' [git-delta]' : '');
 
   for (const rel of touched) {
@@ -139,62 +120,23 @@ async function main() {
     }
     const fm = parsed.fm;
     const isRetired = (fm.status === 'superseded' || fm.status === 'reverted');
-    const isNewToday = String(fm.created || '').slice(0, 10) === today;
-    if (isNewToday && !isRetired && !/^00-System\//.test(rel) && !String(fm.applies_when || '').trim()) {
-      issues.push(`${rel}${srcTag(rel)} created today without required applies_when`);
+    if (!isRetired && !String(fm.applies_when || '').trim()) {
+      issues.push(`${rel}${srcTag(rel)} missing required applies_when`);
       issueRels.add(rel);
       continue;
     }
-    verifyTargets.push(rel);
+    targets.push(rel);
   }
 
-  if (verifyTargets.length > 0 && verifyTargets.length <= 6) {
-    for (const rel of verifyTargets) {
-      try {
-        execFileSync(process.execPath, [path.join(HERE, 'memory-verify.mjs'), '--json', '--', rel], {
-          windowsHide: true,
-          timeout: 15000,
-          stdio: 'ignore',
-        });
-      } catch {
-        issues.push(`${rel}${srcTag(rel)} failed memory-verify`);
-        issueRels.add(rel);
-      }
-    }
-  } else if (verifyTargets.length > 6) {
-    const targetSet = new Set(verifyTargets);
-    try {
-      execFileSync(process.execPath, [path.join(HERE, 'memory-verify.mjs'), '--all', '--json'], {
-        windowsHide: true,
-        timeout: 12000,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-    } catch (e) {
-      try {
-        const parsedAll = JSON.parse(String(e.stdout || ''));
-        for (const row of (parsedAll.cards || [])) {
-          if (row && targetSet.has(row.rel)) {
-            issues.push(`${row.rel}${srcTag(row.rel)} failed memory-verify`);
-            issueRels.add(row.rel);
-          }
-        }
-      } catch {
-        issues.push(`${verifyTargets.length} modified cards failed batch verify`);
-        for (const rel of verifyTargets) issueRels.add(rel);
-      }
+  if (targets.length) {
+    for (const { rel, fail } of verifyTargets(targets)) {
+      if (!fail.length) continue;
+      issues.push(`${rel}${srcTag(rel)} failed memory-verify: ${fail[0].msg}`);
+      issueRels.add(rel);
     }
   }
 
   if (issues.length > 0) {
-    const remainingPost = postToolTouched.filter((r) => issueRels.has(r));
-    if (remainingPost.length > 0) {
-      try {
-        writeFileAtomic(stateFile, JSON.stringify(remainingPost));
-      } catch {}
-    } else if (fs.existsSync(stateFile)) {
-      try { fs.unlinkSync(stateFile); } catch {}
-    }
     if (gitProbe.baseline && gitProbe.currentDirty) {
       const partialFiles = Object.assign(Object.create(null), gitProbe.baseline.files);
       for (const [rel, mt] of Object.entries(gitProbe.currentDirty)) {
@@ -211,20 +153,20 @@ async function main() {
     return;
   }
 
-  if (fs.existsSync(stateFile)) {
-    try { fs.unlinkSync(stateFile); } catch {}
+  try {
+    execFileSync(process.execPath, [path.join(HERE, 'memory-index.mjs'), '--write'], {
+      windowsHide: true, timeout: 12000, stdio: 'ignore',
+    });
+  } catch {
+    process.stdout.write(JSON.stringify({
+      decision: isClaude ? 'block' : 'continue',
+      reason: 'Vault index rebuild failed. Pending changes retained. Retry after fixing the index destination.',
+    }));
+    return;
   }
 
-  if (touched.length > 0) {
-    try {
-      execFileSync(process.execPath, [path.join(HERE, 'memory-index.mjs'), '--write'], {
-        windowsHide: true,
-        timeout: 15000,
-        stdio: 'ignore',
-      });
-    } catch {}
-  }
-
+  for (const event of events) fs.rmSync(event, { force: true });
+  fs.rmSync(stateFile, { force: true });
   if (gitProbe.baseline && gitProbe.currentDirty) {
     try {
       writeFileAtomic(gitProbe.baseFile, JSON.stringify({ startedAt: gitProbe.baseline.startedAt || Date.now(), files: gitProbe.currentDirty }));

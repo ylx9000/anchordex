@@ -2,14 +2,17 @@
 // memory-correct.mjs — Immutable card correction & supersession tool (prepends dated correction block, preserves original body)
 import fs from 'node:fs';
 import path from 'node:path';
+import { withVaultLock } from './vault-lock.mjs';
+import { verifyCandidate } from './memory-verify.mjs';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { VAULT, BACKUP_ROOT, parseCard, localDay, writeFileAtomic, isMainModule, safeResolveRel } from './memory-lib.mjs';
+import { isVaultCard, BACKUP_ROOT, parseCard, localDay, writeFileAtomic, isMainModule, safeResolveRel } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ARGV = process.argv.slice(2);
 let DRY = false;
+let JSON_OUTPUT = false;
 let REBUILD = false;
 let LIST = false;
 let VERIFY_NOW = false;
@@ -22,7 +25,12 @@ let TARGET = '';
 
 for (let i = 0; i < ARGV.length; i++) {
   const a = ARGV[i];
-  if (a === '--dry') DRY = true;
+  if (['--claim', '--actual', '--cmd', '--date', '--supersede'].includes(a) &&
+      ['--dry', '--dry-run', '--rebuild', '--verify', '--list', '--json'].includes(ARGV[i + 1])) {
+    throw new Error('Missing value for ' + a);
+  }
+  if (a === '--json') JSON_OUTPUT = true;
+  else if (a === '--dry' || a === '--dry-run') DRY = true;
   else if (a === '--rebuild') REBUILD = true;
   else if (a === '--list') LIST = true;
   else if (a === '--verify') VERIFY_NOW = true;
@@ -33,45 +41,23 @@ for (let i = 0; i < ARGV.length; i++) {
   else if (a === '--date' && i + 1 < ARGV.length) DATE = ARGV[++i];
   else if (a === '--' && i + 1 < ARGV.length && !TARGET) TARGET = ARGV[++i];
   else if (!a.startsWith('--') && !TARGET) TARGET = a;
+  else if (isMainModule(import.meta.url)) {
+    console.error('Unknown argument or missing value: ' + a);
+    process.exit(2);
+  }
 }
 
 const isFence = (t) => t.startsWith('```') || t.startsWith('~~~');
 
 export function buildInsertion(ls, blockLines) {
-  const hasCorr = (x) => String(x).trim().startsWith('>') && /(实测更正|CORRECTION)/.test(String(x));
   let h = 0, inFence = false, found = false;
   for (; h < ls.length; h++) {
     const t = String(ls[h] || '').replace(/\r$/, '');
     if (isFence(t.trim())) { inFence = !inFence; continue; }
     if (!inFence && /^\uFEFF?#/.test(t)) { found = true; break; }
   }
-  const hasHeading = found;
-  let topEnd = -1;
-  if (hasHeading) {
-    let i = h + 1;
-    while (i < ls.length && String(ls[i] || '').trim() === '') i++;
-    const startBlock = i;
-    while (i < ls.length && String(ls[i] || '').trim().startsWith('>')) i++;
-    if (i > startBlock) topEnd = i;
-  }
-
-  let insertAt;
-  if (topEnd >= 0) insertAt = topEnd;
-  else if (hasHeading) {
-    insertAt = h + 1;
-    while (insertAt < ls.length && String(ls[insertAt] || '').trim() === '') insertAt++;
-  } else {
-    let last = -1;
-    for (let i = 0; i < ls.length; i++) if (hasCorr(ls[i])) last = i;
-    if (last >= 0) {
-      let e = last;
-      while (e < ls.length - 1 && String(ls[e + 1] || '').trim().startsWith('>')) e++;
-      insertAt = e + 1;
-    } else {
-      insertAt = 0;
-      while (insertAt < ls.length && String(ls[insertAt] || '').trim() === '') insertAt++;
-    }
-  }
+  let insertAt = found ? h + 1 : 0;
+  while (insertAt < ls.length && !ls[insertAt].trim()) insertAt++;
 
   const needBlankBefore = insertAt === 0 ? false : String(ls[insertAt - 1] || '').trim() !== '';
   const nextLine = ls[insertAt];
@@ -97,23 +83,13 @@ function upsertFmField(fmText, key, val, nl) {
   return lines.join(nl);
 }
 
-if (isMainModule(import.meta.url)) {
-  if (!TARGET) {
-    console.log('Usage: node memory-correct.mjs <card-rel-path> --claim "..." --actual "..." [--cmd "..."] [--supersede <new-card>] [--verify] [--dry] [--rebuild]');
-    process.exit(2);
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(DATE)) {
-    console.error('Invalid --date value (expected YYYY-MM-DD): ' + DATE);
-    process.exit(2);
-  }
-  let rel, abs;
-  try {
-    ({ norm: rel, abs } = safeResolveRel(TARGET));
-  } catch (e) {
-    console.error(e.message || String(e));
-    process.exit(2);
-  }
-  if (!fs.existsSync(abs)) { console.error('Card not found: ' + abs); process.exit(2); }
+function correct() {
+  if (!TARGET) throw new Error('Expected <card-rel-path> --claim "..." --actual "..." or --supersede <card>');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(DATE) || !Number.isFinite(Date.parse(DATE)) ||
+      new Date(DATE).toISOString().slice(0, 10) !== DATE) throw new Error('Invalid --date: ' + DATE);
+  const { norm: rel, abs } = safeResolveRel(TARGET);
+  if (!isVaultCard(rel)) throw new Error('Expected a Markdown card: ' + rel);
+  if (!fs.existsSync(abs)) throw new Error('Card not found: ' + rel);
   const beforeRaw = fs.readFileSync(abs, 'utf8');
   const before = beforeRaw.replace(/^\uFEFF/, '');
 
@@ -121,29 +97,18 @@ if (isMainModule(import.meta.url)) {
     const hits = before.split(/\r?\n/).filter((l) => /(实测更正|CORRECTION)/.test(l));
     console.log(`${rel}: ${hits.length} correction blocks`);
     for (const h of hits) console.log('  ' + h.slice(0, 180));
-    process.exit(0);
+    return;
   }
 
   let supRel = '';
   if (SUPERSEDE_RAW) {
-    let supAbs;
-    try {
-      ({ norm: supRel, abs: supAbs } = safeResolveRel(SUPERSEDE_RAW));
-    } catch (e) {
-      console.error(e.message || String(e));
-      process.exit(2);
-    }
-    if (!fs.existsSync(supAbs)) {
-      console.error('Superseded target missing: ' + supAbs);
-      process.exit(2);
-    }
+    supRel = safeResolveRel(SUPERSEDE_RAW).norm;
     if (!CLAIM) CLAIM = 'active / current';
     if (!ACTUAL) ACTUAL = `Superseded by ${supRel} (status: superseded)`;
   }
 
-  if (!CLAIM || !ACTUAL) {
-    console.error('Both --claim and --actual (or --supersede) are required.');
-    process.exit(2);
+  if (!CLAIM.trim() || !ACTUAL.trim()) {
+    throw new Error('Both --claim and --actual (or --supersede) are required.');
   }
 
   const p = parseCard(before);
@@ -167,7 +132,8 @@ if (isMainModule(import.meta.url)) {
   let newFm = p.raw;
   if (newFm.length > 0) {
     newFm = upsertFmField(newFm, 'updated', DATE, nl);
-    if (VERIFY_NOW) newFm = upsertFmField(newFm, 'verified_at', DATE, nl);
+    if (p.fm.status === 'draft') newFm = newFm.replace(/^verified_at[ \t]*:.*\r?\n/gm, '');
+    if (VERIFY_NOW && p.fm.status !== 'draft') newFm = upsertFmField(newFm, 'verified_at', DATE, nl);
     if (supRel) {
       newFm = upsertFmField(newFm, 'status', 'superseded', nl);
       newFm = upsertFmField(newFm, 'superseded_by', supRel, nl);
@@ -193,14 +159,32 @@ if (isMainModule(import.meta.url)) {
     if (tail.startsWith(nl) && !tail.startsWith(nl + nl)) out = out.slice(0, newFm.length) + nl + tail;
   }
 
+  const report = verifyCandidate(rel, out);
+  if (report.fail.length) {
+    if (!JSON_OUTPUT) throw new Error(report.fail.map(f => f.msg).join(' | '));
+    console.log(JSON.stringify({ committed: false, verify: report }));
+    process.exitCode = 1;
+    return;
+  }
   const bkDir = path.join(BACKUP_ROOT, `correct-${DATE}-${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`);
   if (!DRY) {
     fs.mkdirSync(bkDir, { recursive: true });
     fs.writeFileSync(path.join(bkDir, path.basename(abs)), beforeRaw, 'utf8');
     writeFileAtomic(abs, out);
   }
-  console.log(`CORRECTED: ${rel} (line ${ins.insertAt + 1}${supRel ? ', superseded -> ' + supRel : ''})`);
-  if (REBUILD && !DRY) {
-    execFileSync(process.execPath, [path.join(HERE, 'memory-index.mjs'), '--write'], { stdio: 'inherit' });
+  const output = `${DRY ? 'PREVIEW' : 'CORRECTED'}: ${rel} (line ${ins.insertAt + 1}${supRel ? ', superseded -> ' + supRel : ''})`;
+  console.log(JSON_OUTPUT ? JSON.stringify({ committed: !DRY, output, verify: report }) : output);
+}
+
+if (isMainModule(import.meta.url)) {
+  try {
+    if (DRY || LIST) correct();
+    else withVaultLock(correct);
+    if (REBUILD && !DRY && !LIST && !process.exitCode) {
+      execFileSync(process.execPath, [path.join(HERE, 'memory-index.mjs'), '--write'], { stdio: 'inherit' });
+    }
+  } catch (err) {
+    console.error(err.message);
+    process.exitCode = 2;
   }
 }

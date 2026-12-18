@@ -2,11 +2,13 @@
 // install.mjs — Zero-dependency cross-agent installer, uninstaller & diagnostics for AnchorDex
 // Supports: antigravity, codex, claude, cursor, dsh, skill, auto, all, --uninstall, and --status
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { parseArgs } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { writeFileAtomic, scanVault, isMainModule } from './memory-lib.mjs';
+import { writeFileAtomic, scanVault, isMainModule, safeResolveRel } from './memory-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -29,25 +31,23 @@ Options:
   --status      Read-only cross-client installation & vault alignment report`);
 }
 
-const argOf = (k, d) => {
-  const eqPrefix = `${k}=`;
-  const eqArg = argv.find((a) => a.startsWith(eqPrefix));
-  if (eqArg !== undefined) {
-    const val = eqArg.slice(eqPrefix.length);
-    return val !== '' ? val : d;
-  }
-  const i = argv.indexOf(k);
-  return i >= 0 && ARGV_SAFE(i) ? argv[i + 1] : d;
-};
-function ARGV_SAFE(i) { return i + 1 < argv.length && !argv[i + 1].startsWith('--'); }
-const TARGET = argOf('--target', 'antigravity').toLowerCase();
-const DRY = argv.includes('--dry-run');
-const NO_MCP = argv.includes('--no-mcp');
-const NO_HOOKS = argv.includes('--no-hooks');
-const STATUS = argv.includes('--status');
-const UNINSTALL = argv.includes('--uninstall');
-const RAW_VAULT = argOf('--vault', '');
-const CUSTOM_SKILL_DIR = argOf('--skill-dir', '');
+const options = isMainModule(import.meta.url) ? parseArgs({
+  args: argv,
+  options: {
+    target: { type: 'string' }, vault: { type: 'string' }, 'skill-dir': { type: 'string' },
+    help: { type: 'boolean', short: 'h' }, status: { type: 'boolean' },
+    'dry-run': { type: 'boolean' }, uninstall: { type: 'boolean' },
+    'no-mcp': { type: 'boolean' }, 'no-hooks': { type: 'boolean' }, 'with-hooks': { type: 'boolean' },
+  },
+}).values : {};
+const TARGET = (options.target ?? 'antigravity').toLowerCase();
+const DRY = options['dry-run'];
+const NO_MCP = options['no-mcp'];
+const NO_HOOKS = options['no-hooks'];
+const STATUS = options.status;
+const UNINSTALL = options.uninstall;
+const RAW_VAULT = options.vault;
+const CUSTOM_SKILL_DIR = options['skill-dir'];
 
 function resolveHome(p) {
   if (!p) return '';
@@ -56,8 +56,30 @@ function resolveHome(p) {
   return path.resolve(p);
 }
 
-const VAULT_DIR = resolveHome(RAW_VAULT || process.env.MEMORY_VAULT_DIR || path.join(HOME, '.memory-vault'));
+let VAULT_DIR = resolveHome(RAW_VAULT || process.env.MEMORY_VAULT_DIR || path.join(HOME, '.memory-vault'));
 const normCmp = (p) => ((process.platform === 'win32' || process.platform === 'darwin') ? path.resolve(p).toLowerCase() : path.resolve(p));
+
+const manifestName = '.anchordex-files.json';
+const copied = new Set();
+const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+function overlaps(a, b) {
+  const first = normCmp(a), second = normCmp(b);
+  return path.parse(first).root === first || path.parse(second).root === second ||
+    first === second || first.startsWith(second + path.sep) || second.startsWith(first + path.sep);
+}
+
+function saveManifest(dir) {
+  if (DRY) return;
+  const file = path.join(dir, manifestName);
+  const old = readJsonSafe(file);
+  const files = Object.assign(Object.create(null), old?.files || {});
+  for (const dst of copied) {
+    if (!dst.startsWith(dir + path.sep)) continue;
+    files[path.relative(dir, dst).split(path.sep).join('/')] = digest(dst);
+  }
+  writeFileAtomic(file, JSON.stringify({ owner: 'anchordex', files }, null, 2) + '\n');
+}
 
 function copyDirSync(src, dst) {
   if (DRY) return;
@@ -68,7 +90,7 @@ function copyDirSync(src, dst) {
     const sp = path.join(src, e.name);
     const dp = path.join(dst, e.name);
     if (e.isDirectory()) copyDirSync(sp, dp);
-    else if (e.isFile()) fs.copyFileSync(sp, dp);
+    else if (e.isFile()) copyFileSafe(sp, dp);
   }
 }
 
@@ -76,6 +98,7 @@ function copyFileSafe(src, dst) {
   if (DRY) return;
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
+  copied.add(dst);
 }
 
 function removeDirSafe(dirPath, label) {
@@ -86,15 +109,37 @@ function removeDirSafe(dirPath, label) {
     console.log(`[${label}] Skipping ${dirPath}: refuses to remove filesystem root or HOME.`);
     return;
   }
-  const hasSig = ['SKILL.md', 'plugin.json', path.join('skills', 'memory-vault', 'SKILL.md')].some((rel) =>
-    fs.existsSync(path.join(abs, rel)),
-  );
-  if (!hasSig) {
-    console.log(`[${label}] Skipping ${dirPath}: AnchorDex signature files (SKILL.md / plugin.json) not found.`);
+  const file = path.join(abs, manifestName);
+  const manifest = readJsonSafe(file);
+  const vault = readPluginConfigVault(abs) || VAULT_DIR;
+  if (overlaps(abs, vault) || overlaps(abs, VAULT_DIR)) {
+    console.log(`[${label}] Skipping installation overlapping Vault: ${abs}`);
     return;
   }
-  console.log(`[${label}] Removing ${dirPath}`);
-  if (!DRY) fs.rmSync(dirPath, { recursive: true, force: true });
+  if (manifest?.owner !== 'anchordex' || !manifest.files) {
+    console.log(`[${label}] No AnchorDex file manifest, leaving ${abs} intact.`);
+    return;
+  }
+  console.log(`[${label}] Removing managed files in ${abs}`);
+  if (DRY) return;
+  const realRoot = fs.realpathSync(abs);
+  const parents = new Set([realRoot]);
+  for (const [rel, hash] of Object.entries(manifest.files)) {
+    const dst = safeResolveRel(rel, abs).abs;
+    if (!fs.existsSync(dst)) continue;
+    if (!fs.statSync(dst).isFile() || digest(dst) !== hash) {
+      console.log(`[${label}] Retaining modified file: ${rel}`);
+      continue;
+    }
+    fs.unlinkSync(dst);
+    for (let d = path.dirname(dst); d !== realRoot && d !== path.dirname(d); d = path.dirname(d)) {
+      parents.add(d);
+    }
+  }
+  fs.unlinkSync(file);
+  for (const dir of [...parents].sort((a, b) => b.length - a.length)) {
+    if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+  }
 }
 
 function writeTextBackedUp(dst, content) {
@@ -130,11 +175,9 @@ function writeJsonSafe(dst, obj) {
 
 function syncPluginConfig(destDir) {
   const cfgPath = path.join(destDir, 'plugin-config.json');
-  if (RAW_VAULT) {
-    if (!DRY) writeFileAtomic(cfgPath, JSON.stringify({ vaultDir: VAULT_DIR }, null, 2) + '\n');
-  } else if (!DRY && fs.existsSync(cfgPath)) {
-    try { fs.unlinkSync(cfgPath); } catch {}
-  }
+  if (DRY) return;
+  writeFileAtomic(cfgPath, JSON.stringify({ vaultDir: VAULT_DIR }, null, 2) + '\n');
+  copied.add(cfgPath);
 }
 
 function stripJsoncCommentsAndTrailingCommas(raw) {
@@ -325,11 +368,11 @@ function scanTomlLines(rawToml) {
           }
         }
         const hdrClean = noComment.trim();
-        if (!hdrClean.includes('=')) {
-          const dbl = hdrClean.match(/^\[\[(.+)\]\]$/);
-          const sgl = !dbl ? hdrClean.match(/^\[([^\[\]]+)\]$/) : null;
-          const inner = (dbl ? dbl[1] : (sgl ? sgl[1] : '')).trim();
-          if (inner) tableHeader = inner.replace(/\s*\.\s*/g, '.');
+        if (hdrClean.startsWith('[') && hdrClean.endsWith(']')) {
+          // Any table starts a new section, even with "=" or brackets in quoted keys.
+          // Canonicalize only the two headers we own. A quoted dot is not a separator.
+          const match = hdrClean.match(/^\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:memory_vault|"memory_vault"|'memory_vault')\s*(\.\s*(?:env|"env"|'env'))?\s*\]$/);
+          tableHeader = match ? 'mcp_servers.memory_vault' + (match[1] ? '.env' : '') : hdrClean;
         }
       }
     }
@@ -398,10 +441,13 @@ function inspectCodexMcp(cfgPath) {
   }
 }
 
-function spliceCodexMcpBlock(rawToml, replacementBlock = '') {
+function spliceCodexMcpBlock(rawToml, replacementBlock = '', { requireOwned = false } = {}) {
   const scanned = scanTomlLines(rawToml);
   const start = scanned.findIndex((x) => x.tableHeader === 'mcp_servers.memory_vault');
   if (start < 0) {
+    if (scanned.some(row => row.tableHeader === 'mcp_servers.memory_vault.env')) {
+      throw new Error('Orphan Codex MCP environment table. Existing config was not changed.');
+    }
     if (!replacementBlock) return { found: false, text: rawToml };
     const trimmed = String(rawToml || '').replace(/\s+$/, '');
     const joined = trimmed ? `${trimmed}\n\n${replacementBlock.trimStart()}` : replacementBlock.trimStart();
@@ -416,6 +462,14 @@ function spliceCodexMcpBlock(rawToml, replacementBlock = '') {
     }
   }
   const lines = scanned.map((x) => x.line);
+  if (scanned.some((row, i) => (i < start || i >= end) &&
+    ['mcp_servers.memory_vault', 'mcp_servers.memory_vault.env'].includes(row.tableHeader))) {
+    throw new Error('Ambiguous Codex MCP tables. Existing config was not changed.');
+  }
+  if (requireOwned && !lines.slice(start, end).some(line =>
+    /^\s*args\s*=\s*\[\s*"[^\r\n]*memory-mcp-server\.mjs"\s*\]/.test(line))) {
+    throw new Error('Unrecognized Codex memory_vault registration. Existing config was not changed.');
+  }
   const before = lines.slice(0, start);
   while (before.length && before[before.length - 1].trim() === '') before.pop();
   const after = lines.slice(end);
@@ -424,7 +478,7 @@ function spliceCodexMcpBlock(rawToml, replacementBlock = '') {
   const parts = [];
   if (before.length) parts.push(before.join('\n'));
   if (replacementBlock.trim()) parts.push(replacementBlock.trim());
-  if (after.length) parts.push(after.join('\n'));
+  if (after.length) parts.push(after.join('\n').replace(/\n+$/, ''));
   const text = parts.length ? parts.join('\n\n') + '\n' : '';
   return { found: true, text };
 }
@@ -529,7 +583,7 @@ function initVaultSkeleton() {
     for (const e of fs.readdirSync(src, { withFileTypes: true })) {
       if (e.isSymbolicLink()) continue;
       const sp = path.join(src, e.name);
-      const dp = path.join(dst, e.name);
+      const dp = path.join(dst, e.name === 'gitignore.template' ? '.gitignore' : e.name);
       if (e.isDirectory()) {
         if (!DRY) fs.mkdirSync(dp, { recursive: true });
         walkTpl(sp, dp);
@@ -552,7 +606,7 @@ function initVaultSkeleton() {
 
 function buildMcpEntry(mcpScriptPath, clientName) {
   const env = { MEMORY_VAULT_CLIENT: clientName };
-  if (RAW_VAULT) env.MEMORY_VAULT_DIR = VAULT_DIR;
+  env.MEMORY_VAULT_DIR = VAULT_DIR;
   return {
     command: process.execPath,
     args: [mcpScriptPath],
@@ -570,6 +624,7 @@ function installSkillBundle(destDir) {
   copyDirSync(path.join(REPO_ROOT, 'templates'), path.join(destDir, 'templates'));
   copyFileSafe(path.join(REPO_ROOT, 'package.json'), path.join(destDir, 'package.json'));
   syncPluginConfig(destDir);
+  saveManifest(destDir);
 }
 
 // Note: On Windows cmd.exe / CreateProcess, double quotes protect spaces,
@@ -611,6 +666,7 @@ function installAntigravity() {
         }
       }
     }
+    copied.add(path.join(dest, 'hooks.json'));
     if (!DRY) writeFileAtomic(path.join(dest, 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n');
   }
   syncPluginConfig(dest);
@@ -624,7 +680,9 @@ function installAntigravity() {
       },
     };
     writeJsonSafe(path.join(dest, 'mcp_config.json'), mcpCfg);
+    copied.add(path.join(dest, 'mcp_config.json'));
   }
+  saveManifest(dest);
 }
 
 function registerJsonMcp(mcpPath, skillDir, clientName, label) {
@@ -639,10 +697,9 @@ function registerJsonMcp(mcpPath, skillDir, clientName, label) {
 function unregisterJsonMcp(mcpPath, label) {
   if (!fs.existsSync(mcpPath)) return;
   const cur = readJsonSafe(mcpPath, { throwOnCorrupt: true });
-  if (!cur || !cur.mcpServers || (!cur.mcpServers.memory_vault && !cur.mcpServers['memory-vault'])) return;
+  if (!cur?.mcpServers?.memory_vault?.args?.some(a => path.basename(a) === 'memory-mcp-server.mjs')) return;
   console.log(`[${label}] Removing MCP registration from ${mcpPath}`);
   delete cur.mcpServers.memory_vault;
-  delete cur.mcpServers['memory-vault'];
   writeJsonSafe(mcpPath, cur);
 }
 
@@ -708,7 +765,7 @@ function installCodex() {
     const mcpScript = tomlString(path.join(skillDir, 'scripts', 'memory-mcp-server.mjs'));
     const cmdExe = tomlString(process.execPath);
     const envLines = ['MEMORY_VAULT_CLIENT = "codex"'];
-    if (RAW_VAULT) envLines.push(`MEMORY_VAULT_DIR = ${tomlString(VAULT_DIR)}`);
+    envLines.push(`MEMORY_VAULT_DIR = ${tomlString(VAULT_DIR)}`);
     const block = [
       '[mcp_servers.memory_vault]',
       `command = ${cmdExe}`,
@@ -771,12 +828,63 @@ function uninstallDsh() {
   removeDirSafe(path.join(HOME, '.dsh', 'skills', 'memory-vault'), 'dsh');
 }
 
+function installationDir(target) {
+  if (target === 'skill') return resolveHome(CUSTOM_SKILL_DIR);
+  if (target === 'antigravity') return path.join(HOME, '.gemini', 'config', 'plugins', 'memory-vault');
+  const base = target === 'claude' && getClaudeBaseDir() || path.join(HOME, '.' + target);
+  return path.join(base, 'skills', 'memory-vault');
+}
+
+function preflight(targets) {
+  const dirs = targets.map(installationDir);
+  const installed = new Set(dirs.map(readPluginConfigVault).filter(Boolean));
+  if (!UNINSTALL && !RAW_VAULT && !process.env.MEMORY_VAULT_DIR) {
+    if (installed.size > 1) throw new Error('Multiple Vault paths in use. Choose one with --vault.');
+    if (installed.size === 1) VAULT_DIR = [...installed][0];
+  }
+  if (!UNINSTALL) {
+    for (const dir of dirs) {
+      if (overlaps(dir, VAULT_DIR)) throw new Error('Keep the Vault outside installation directories.');
+      const pkg = readJsonSafe(path.join(dir, 'package.json'), { throwOnCorrupt: true });
+      if ((pkg || fs.existsSync(path.join(dir, 'SKILL.md')) || fs.existsSync(path.join(dir, 'plugin.json'))) &&
+          pkg?.name !== 'anchordex') throw new Error('Unmanaged installation directory: ' + dir);
+    }
+  }
+  const checkJSON = (file, key) => {
+    const obj = readJsonSafe(file, { throwOnCorrupt: true });
+    if (obj === null) return;
+    if (typeof obj !== 'object' || Array.isArray(obj) ||
+        (key in obj && (!obj[key] || typeof obj[key] !== 'object' || Array.isArray(obj[key])))) {
+      throw new Error('Invalid ' + key + ' in ' + file);
+    }
+    if (key === 'hooks' && Object.values(obj.hooks || {}).some(v => !Array.isArray(v))) {
+      throw new Error('Invalid hook groups in ' + file);
+    }
+    const server = obj.mcpServers?.memory_vault;
+    if (!UNINSTALL && server && !server.args?.some(a => path.basename(a) === 'memory-mcp-server.mjs')) {
+      throw new Error('Conflicting memory_vault registration in ' + file);
+    }
+  };
+  if (targets.includes('claude')) {
+    if (!NO_HOOKS) checkJSON(getClaudeSettingsPath(), 'hooks');
+    if (!NO_MCP) checkJSON(getClaudeMcpPath(), 'mcpServers');
+  }
+  if (!NO_MCP && targets.includes('cursor')) checkJSON(path.join(HOME, '.cursor', 'mcp.json'), 'mcpServers');
+  if (!NO_MCP && targets.includes('codex')) {
+    const file = path.join(HOME, '.codex', 'config.toml');
+    if (fs.existsSync(file)) spliceCodexMcpBlock(fs.readFileSync(file, 'utf8'), '', { requireOwned: true });
+  }
+}
+
 export { tomlString, spliceCodexMcpBlock, inspectCodexMcp, readJsonSafe };
 
 if (isMainModule(import.meta.url)) {
   if (argv.includes('--help') || argv.includes('-h')) {
     printHelp();
     process.exit(0);
+  }
+  if (['target', 'skill-dir', 'vault'].some(key => options[key] !== undefined && !options[key].trim())) {
+    throw new Error('Empty installer option');
   }
   if (STATUS) {
     printStatus();
@@ -812,6 +920,7 @@ if (isMainModule(import.meta.url)) {
     }
   }
 
+  preflight(targets);
   if (UNINSTALL) {
     for (const t of targets) {
       if (t === 'antigravity') uninstallAntigravity();
