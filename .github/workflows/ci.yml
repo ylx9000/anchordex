@@ -6,6 +6,10 @@ on:
     tags: ["v*"]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
 permissions:
   contents: read
 
@@ -14,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         node-version: [20, 22, 24]
 
     runs-on: ${{ matrix.os }}
@@ -43,6 +47,52 @@ jobs:
 
       - name: Dry-run cross-client installer and status
         run: |
+          node scripts/install.mjs --dry-run --target auto
+          node scripts/install.mjs --dry-run --target all
+          node scripts/install.mjs --status
+
+  verify-macos:
+    name: verify (macos-latest, 20/22/24)
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Verify on Node.js 20
+        run: |
+          node -v
+          npm run prepublishOnly
+          node scripts/install.mjs --dry-run --target auto
+          node scripts/install.mjs --dry-run --target all
+          node scripts/install.mjs --status
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Verify on Node.js 22
+        run: |
+          node -v
+          npm run prepublishOnly
+          node scripts/install.mjs --dry-run --target auto
+          node scripts/install.mjs --dry-run --target all
+          node scripts/install.mjs --status
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Verify on Node.js 24
+        run: |
+          node -v
+          npm run prepublishOnly
           node scripts/install.mjs --dry-run --target auto
           node scripts/install.mjs --dry-run --target all
           node scripts/install.mjs --status
