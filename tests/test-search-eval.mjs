@@ -240,6 +240,17 @@ try {
   assert.equal(cachedRes.fromCache, true);
   assert.ok(fs.existsSync(CACHE_FILE), 'hashed CACHE_FILE exists after memory-index --write');
 
+  // Never expose the retained metadata to a caller or reuse it over changed cache bytes.
+  cachedRes.results[0].tags.push('caller-only');
+  const repeated = searchVaultCards({ query: 'SQLite WAL SQLITE_BUSY', limit: 3 });
+  assert.equal(repeated.fromCache, true);
+  assert.ok(!repeated.results[0].tags.includes('caller-only'));
+  const snapshot = fs.readFileSync(CACHE_FILE, 'utf8');
+  fs.writeFileSync(CACHE_FILE, '!' + snapshot.slice(1));
+  assert.equal(searchVaultCards({ query: 'SQLite WAL SQLITE_BUSY' }).fromCache, false);
+  fs.writeFileSync(CACHE_FILE, snapshot);
+  assert.equal(searchVaultCards({ query: 'SQLite WAL SQLITE_BUSY' }).fromCache, true);
+
   // In-place file edit invalidation
   const editCardAbs = path.join(VAULT, '07-Tools', 'git-lfs-checkout-quirk.md');
   const prevText = fs.readFileSync(editCardAbs, 'utf8');

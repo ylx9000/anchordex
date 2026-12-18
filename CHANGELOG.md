@@ -9,6 +9,7 @@ All notable changes to AnchorDex are documented in this file. The format follows
 - Capture a fact with `memory_remember` or `anchordex remember`. Preview, save a draft, compare similar cards and approve confirmed rules under the local vault lock.
 - Read by path or query with `memory_read` and `anchordex read`. Choose metadata, conclusion, details or full Markdown and optionally cap body characters.
 - Scope recall to an explicit project ID. Explain search decisions, recognize common Chinese follow-up questions and check named runtime versions.
+- Reuse a bounded parsed search cache in long-running MCP sessions while checking the on-disk cache contents and every card on each request.
 - Exercise concurrent capture, project conflicts, draft approval, multilingual queries and compact reads in CLI, MCP, Hook and offline package tests.
 
 ### Upgrade

@@ -267,10 +267,16 @@ function buildSnippet({body, snippetBase}, terms) {
   return String(snippetBase || '').slice(0, 180);
 }
 
+// Long-lived MCP processes can reuse one parsed snapshot. Always compare the entire
+// on-disk payload AND recheck the index, synonyms and each card on every request.
+let lastSnapshot;
+const prepared = new WeakMap();
+const MAX_RETAINED_CHARS = 8 * 1024 * 1024;
+
 function tryLoadCache() {
   try {
     const raw = fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, '');
-    const cache = JSON.parse(raw);
+    const cache = lastSnapshot?.raw === raw ? lastSnapshot.cache : JSON.parse(raw);
     if (!cache || cache.schemaVersion !== 3 || cache.generatedAt?.slice(0, 10) !== localDay(new Date(Date.now())) || !Array.isArray(cache.cards) || !cache.tagFreq || typeof cache.tagFreq !== 'object') return null;
     if (path.resolve(cache.vault || '') !== path.resolve(VAULT)) return null;
 
@@ -289,7 +295,7 @@ function tryLoadCache() {
       const rel = path.relative(VAULT, fp).replace(/\\/g, '/');
       if (!isVaultCard(rel)) continue;
       const card = byRel.get(rel);
-      if (!card || typeof card.body !== 'string') return null;
+      if (!card || typeof card.body !== 'string' || !Array.isArray(card.tags)) return null;
       const st = fs.lstatSync(fp);
       if (!st.isFile() || st.mtimeMs !== card.mtimeMs || st.ctimeMs !== card.ctimeMs || st.size !== card.size) return null;
       byRel.delete(rel);
@@ -300,6 +306,7 @@ function tryLoadCache() {
       if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') safeTagFreq[k] = v;
       else if (k === 'constructor') safeTagFreq[k] = v;
     }
+    lastSnapshot = raw.length <= MAX_RETAINED_CHARS ? { raw, cache } : undefined;
     return { cards: cache.cards, tagFreq: safeTagFreq, fromCache: true };
   } catch {
     return null;
@@ -387,7 +394,9 @@ export function searchVaultCards({ project, query = '', kind = '', tag = '', inc
   const maxLimit = Math.max(1, Math.min(parseIntParam(limit, 8, { min: 1 }), 30));
 
   const tax = loadTaxonomy();
-  const snapshot = tryLoadCache() || scanVaultOnceForSearch(tax);
+  const cached = tryLoadCache();
+  if (!cached) lastSnapshot = undefined;
+  const snapshot = cached || scanVaultOnceForSearch(tax);
   const { fromCache } = snapshot;
   const cards = snapshot.cards.filter(c => !c.project || c.project === scope);
   let tagFreq = snapshot.tagFreq;
@@ -433,20 +442,24 @@ export function searchVaultCards({ project, query = '', kind = '', tag = '', inc
     if (!includeRetired && c.isRetired) continue;
     const fmKind = String(c.kind || '').toLowerCase();
     if (kindFilter && fmKind !== kindFilter) continue;
-    const tagsLower = (c.tags || []).map((t) => String(t).toLowerCase());
-    if (tagFilter && !tagsLower.some((t) => t.includes(tagFilter))) continue;
-
-    const titleLow = String(c.title || '').toLowerCase();
-    const relLow = String(c.rel || '').toLowerCase();
-    const awLow = String(c.appliesWhen || '').toLowerCase();
-    const tagsJoined = tagsLower.join(' ');
-    const bodyLow = c.body.toLowerCase();
-    const blob = titleLow + '\n' + tagsJoined + '\n' + awLow + '\n' + relLow + '\n' + bodyLow;
+    if (tagFilter && !c.tags.some(t => String(t).toLowerCase().includes(tagFilter))) continue;
+    let item = fromCache && prepared.get(c);
+    if (!item) {
+      const titleLow = String(c.title || '').toLowerCase();
+      const relLow = String(c.rel || '').toLowerCase();
+      const awLow = String(c.appliesWhen || '').toLowerCase();
+      const tagsJoined = (c.tags || []).join(' ').toLowerCase();
+      const bodyLow = c.body.toLowerCase();
+      const blob = [titleLow, tagsJoined, awLow, relLow, bodyLow].join('\n');
+      item = { c, fmKind, titleLow, relLow, awLow, tagsJoined, bodyLow, blob };
+      if (fromCache && lastSnapshot) prepared.set(c, item);
+    }
+    const { blob } = item;
 
     for (const term of allTerms) {
       if (textHasTerm(blob, term)) df.set(term, (df.get(term) || 0) + 1);
     }
-    loaded.push({ c, fmKind, titleLow, relLow, awLow, tagsJoined, bodyLow, blob });
+    loaded.push(item);
   }
 
   const N = Math.max(1, loaded.length);
@@ -633,7 +646,8 @@ export function searchVaultCards({ project, query = '', kind = '', tag = '', inc
     }
   }
   results.sort((a, b) => Number(a.decision === 'excluded') - Number(b.decision === 'excluded')
-    || b.score - a.score || (b.updated || '').localeCompare(a.updated || '') || a.rel.localeCompare(b.rel));
+    || b.score - a.score || (a.updated === b.updated ? 0 : (b.updated || '').localeCompare(a.updated || ''))
+    || (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   const snippetTerms = [...allTerms, ...bigrams];
   return {
     query: qStr,
@@ -641,7 +655,7 @@ export function searchVaultCards({ project, query = '', kind = '', tag = '', inc
     totalMatches: results.length,
     results: results.slice(0, maxLimit).map(({ card, ...row }) => {
       const correction = latestCorrection(card.body);
-      return { ...row, ...(correction && { corrected: true }),
+      return { ...row, tags: [...row.tags], ...(correction && { corrected: true }),
         snippet: correction ? correction.slice(0, 180) : buildSnippet(card, snippetTerms) };
     }),
   };
